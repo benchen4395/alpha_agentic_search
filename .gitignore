@@ -15,6 +15,7 @@ scripts/__pycache__/
 .ruff_cache/
 *.egg-info/
 .venv/
+data/
 data/rag_data/
 # ---- SQLite 运行时临时文件（diskcache 用 WAL 模式）----
 # `data/qa_cache/` 与 `data/search_cache/` 里的 cache.db 是**被追踪**的
