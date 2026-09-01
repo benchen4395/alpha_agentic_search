@@ -1,0 +1,1856 @@
+# tests/test_agentic.py
+"""P0/P1 改造的单测：KnowledgeState / Budget / AgentLoop / Browser / Router。
+
+════════════════════════════════════════════════════════════════════════
+测试策略
+════════════════════════════════════════════════════════════════════════
+这批改造的核心风险不是"功能不 work"，而是**回归**：
+loop / 正文抓取 / 动态路由都插在既有主链路上，一旦某个降级路径写错，
+就会把一个本来能答的问题变成答不出。所以这里的用例密度集中在：
+
+  1. **降级路径**（LLM 挂了 / 解析失败 / 预算耗尽）必须仍返回可用结果；
+  2. **off-by-one**（Update 的 1-based → 0-based）—— 这类 bug 不报错，
+     只是默默改错一行，靠 review 很难发现；
+  3. **不劣化保证**（动态路由裁剪后非空、蒸馏为空时不替换原结果）。
+
+`AgentLoop` 通过注入 `retrieve_fn` 实现完全离线可测（不需要索引、
+不需要联网），LLM 则用 monkeypatch 打掉 —— 这正是当初把 retrieve
+设计成注入参数而非直接依赖 `LayeredRetriever` 的原因。
+"""
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from src.pipeline.budget import Budget, unlimited
+from src.pipeline.knowledge import UNKNOWN, Hop, KnowledgeState
+
+
+# ============================================================
+#                      KnowledgeState
+# ============================================================
+class TestKnowledgeState:
+    def test_hop_resolved_recognizes_unknown_variants(self):
+        """`unkown` / `unknown` / 中文"未知" 都必须判为未解出。
+
+        为什么要覆盖多种拼写：prompt 里要求模型输出 `unkown`（故意的
+        错拼，与协议对齐），但模型经常"善意地纠正"成 `unknown`。
+        只比对一种字面量会漏掉一半，导致空槽位被误判为已解出 ——
+        loop 会提前终止，而那一跳根本没答上。
+        """
+        for bad in ("unkown", "unknown", "UNKNOWN", "未知", "不详", "n/a", ""):
+            assert not Hop("q", bad).resolved, bad
+        assert Hop("q", "1976年2月24日").resolved
+
+    def test_add_then_open_hops(self):
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="q1", answer=UNKNOWN)
+        st.apply("add", question="q2", answer="有答案")
+        assert len(st.trajectory) == 2
+        assert [h.question for h in st.open_hops] == ["q1"]
+        assert not st.complete            # 还有 open hop
+
+    def test_complete_requires_nonempty_trajectory(self):
+        """空 trajectory 不能算 complete。
+
+        否则 planner 失败（trajectory 为空）时，loop 第一轮就判定
+        "全部解决了"直接退出，退化成 baseline 且毫无提示。
+        """
+        st = KnowledgeState(question="Q")
+        assert not st.complete
+
+    def test_planner_guess_is_not_grounded(self):
+        """planner 凭记忆猜的答案不算"已完成" —— 必须去检索核实。
+
+        这是一个**实测踩到的真实缺陷**：问「苹果CEO的出生地」，
+        planner 一次调用就把两槽都填满了（其中出生地答成"莫比尔"，
+        正确答案是"罗伯茨代尔"）。若按 resolved 判定，`complete` 立即为真，
+        loop 一次检索都不发起就交出幻觉 —— 看起来极其高效，实际没干活。
+        """
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="库克出生地", answer="莫比尔",
+                 source="planner")
+        assert st.trajectory[0].resolved          # 有答案
+        assert not st.trajectory[0].grounded      # 但没有证据
+        assert not st.complete                    # 所以不算完成
+        assert len(st.open_hops) == 1             # 仍在工作队列里
+        assert len(st.unverified_hops) == 1
+
+    def test_search_evidence_upgrades_planner_guess(self):
+        """检索证据必须能覆盖 planner 的猜测。"""
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="库克出生地", answer="莫比尔",
+                 source="planner")
+        op = st.apply("update", index=0, answer="罗伯茨代尔", source="search")
+        assert op == "update"
+        assert st.trajectory[0].answer == "罗伯茨代尔"
+        assert st.trajectory[0].grounded
+        assert st.complete
+
+    def test_planner_guess_cannot_override_evidence(self):
+        """反向不成立：不允许用记忆推翻已有证据。
+
+        source 的可信度是有序的（search > planner）。
+        """
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="q", answer="证据说的", source="search")
+        op = st.apply("update", index=0, answer="记忆说的", source="planner")
+        assert op == "noop"
+        assert st.trajectory[0].answer == "证据说的"
+
+    def test_confirm_upgrades_credibility_without_changing_text(self):
+        """证据印证了 planner 的猜测 → 只升级可信度，不改文字。
+
+        缺这个操作会造成实测观察到的浪费：planner 猜「CEO = 蒂姆·库克」
+        （对的但无证据），loop 花一跳搜到了印证材料，Update Agent 却按
+        "只是重复已有内容"判成 NOOP —— 那一跳的钱白付，槽位仍未核实，
+        loop 只能一路跑到 max_hops。
+        """
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="CEO是谁", answer="蒂姆·库克",
+                 source="planner")
+        assert not st.trajectory[0].grounded
+        op = st.apply("confirm", index=0, citations=[1, 2])
+        assert op == "confirm"
+        assert st.trajectory[0].answer == "蒂姆·库克"     # 文字不变
+        assert st.trajectory[0].grounded                  # 可信度升级
+        assert st.trajectory[0].citations == [1, 2]
+        assert st.complete
+
+    def test_confirm_is_noop_on_already_grounded(self):
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="q", answer="a", source="search")
+        assert st.apply("confirm", index=0) == "noop"
+
+    def test_confirm_is_noop_on_empty_slot(self):
+        """空槽位没什么可印证的 —— 别把 UNKNOWN 标成"已核实"。"""
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="q", answer=UNKNOWN)
+        assert st.apply("confirm", index=0) == "noop"
+        assert not st.trajectory[0].grounded
+
+    def test_confirm_matching_is_zero_cost_fallback(self):
+        """字面匹配补救：蒸馏出的事实包含未核实答案 → 自动升级。"""
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="CEO是谁", answer="蒂姆·库克",
+                 source="planner")
+        op = st.confirm_matching("蒂姆·库克自 2011 年起担任苹果公司首席执行官",
+                                 citations=[1])
+        assert op == "confirm"
+        assert st.trajectory[0].grounded
+
+    def test_confirm_matching_requires_real_overlap(self):
+        """无关证据不能误判为印证。"""
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="CEO是谁", answer="蒂姆·库克",
+                 source="planner")
+        assert st.confirm_matching("微软公司总部位于雷德蒙德") == "noop"
+        assert not st.trajectory[0].grounded
+
+    def test_unverified_answers_are_marked_in_render(self):
+        """未核实的答案必须在渲染时**显式标注**。
+
+        不标的话，最终作答模型会把 planner 的猜测与检索到的事实
+        当成同等可信 —— 幻觉就被静默洗白成"已确认的中间结论"。
+        """
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="q1", answer="猜的", source="planner")
+        st.apply("add", question="q2", answer="查到的", source="search")
+        text = st.as_trajectory_text()
+        assert "未经检索核实" in text
+        # 有证据的那条不该被打标
+        assert text.count("未经检索核实") == 1
+
+    def test_render_strips_stale_citation_markers(self):
+        """蒸馏残留的 [n] 必须剥掉 —— 编号跨 evidence block 不可比。
+
+        实测后果：每跳的 block 各自从 1 编号，把 `[8,11]` 原样带进
+        最终 prompt，作答模型会照抄，产出指向不存在条目的引用，
+        Verifier 随即报「引用的 [8,11] 不在资料中」。
+        """
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="q", answer="该校位于郑州市 [8,11]",
+                 source="search", citations=[8, 11])
+        text = st.as_trajectory_text()
+        assert "[8,11]" not in text
+        assert "[8" not in text
+        assert "郑州市" in text
+        # 程序侧仍保留出处（只是不给模型看）
+        assert st.trajectory[0].citations == [8, 11]
+
+    def test_add_dedups_same_question(self):
+        """同一子问题不重复追加，且会顺手填上已有的空槽位。"""
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="谁是CEO", answer=UNKNOWN)
+        op = st.apply("add", question="谁是CEO", answer="张三")
+        assert op == "update"                    # 退化成填空
+        assert len(st.trajectory) == 1
+        assert st.trajectory[0].answer == "张三"
+
+    def test_update_never_erases_a_resolved_fact(self):
+        """用无效答案 update 已解出的条目 → 必须 NOOP，不能擦成 UNKNOWN。
+
+        这是一条**防倒退**的硬约束：一次失败的检索若能把之前好不容易
+        解出来的事实擦掉，多跳就变成了"越搜越差"。
+        """
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="q1", answer="已知答案")
+        op = st.apply("update", index=0, answer=UNKNOWN)
+        assert op == "noop"
+        assert st.trajectory[0].answer == "已知答案"
+
+    def test_update_missing_target_degrades_to_add(self):
+        """要改的条目不存在 → 当作新事实追加，而不是丢弃。"""
+        st = KnowledgeState(question="Q")
+        op = st.apply("update", index=7, question="新问题", answer="新答案")
+        assert op == "add"
+        assert len(st.trajectory) == 1
+
+    def test_already_searched_catches_near_duplicates(self):
+        """近似重复的 query 要被挡住 —— 否则 loop 会原地打转烧预算。"""
+        st = KnowledgeState(question="Q")
+        st.note_search("苹果公司 CEO 是谁")
+        assert st.already_searched("苹果公司 CEO 是谁")
+        assert st.already_searched("苹果公司CEO是谁？")     # 标点/空格差异
+        assert not st.already_searched("微软公司 CEO 是谁")  # 换实体，应放行
+
+    def test_already_searched_blocks_empty_query(self):
+        """空 query 视为已搜过 —— 挡掉它比让检索层收到空串更安全。"""
+        assert KnowledgeState(question="Q").already_searched("")
+
+    def test_keep_passages_dedups_and_caps(self):
+        """保留原文要去重且有上限，否则它会成为第二个无边界累积点。"""
+        class P:
+            def __init__(self, u, t):
+                self.url, self.text = u, t
+
+        st = KnowledgeState(question="Q")
+        st.keep_passages([P("u1", "a"), P("u1", "a"), P("u2", "b")])
+        assert len(st.kept_passages) == 2
+        st.keep_passages([P(f"u{i}", "x") for i in range(50)], limit=5)
+        assert len(st.kept_passages) <= 5
+
+    def test_trajectory_text_truncates_long_answers(self):
+        """蒸馏机制不能被"模型吐回一整段"单点绕过。"""
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="q1", answer="很长" * 500)
+        text = st.as_trajectory_text(max_answer_len=50)
+        assert len(text) < 200
+        assert "…" in text
+
+    def test_trajectory_text_shows_unknown_slots(self):
+        """未解出的槽位必须**显式**出现，模型才知道还缺什么。"""
+        st = KnowledgeState(question="Q")
+        st.apply("add", question="q1", answer=UNKNOWN)
+        assert UNKNOWN in st.as_trajectory_text()
+
+
+# ============================================================
+#                         Budget
+# ============================================================
+class TestBudget:
+    def test_call_limit(self):
+        b = Budget(max_llm_calls=2, max_seconds=0)
+        assert b.can_afford("a")
+        b.reserve("a")
+        assert b.can_afford("b")
+        b.reserve("b")
+        assert not b.can_afford("c")
+        assert b.exhausted
+        assert "调用数" in b.exhausted_reason
+
+    def test_time_limit(self):
+        b = Budget(max_llm_calls=0, max_seconds=0.05)
+        assert b.can_afford()
+        time.sleep(0.06)
+        assert not b.can_afford()
+        assert "墙钟" in b.exhausted_reason
+
+    def test_min_seconds_prevents_doomed_call(self):
+        """只剩 0.1s 却要发起一个至少 10s 的调用 → 应当直接拒绝。
+
+        没有这个参数的话，`can_afford` 会放行，然后那次调用必然超支 ——
+        预算上限就形同虚设了。
+        """
+        b = Budget(max_llm_calls=0, max_seconds=0.2)
+        assert b.can_afford(min_seconds=0.01)
+        assert not b.can_afford(min_seconds=10.0)
+
+    def test_reserve_before_call_prevents_overspend(self):
+        """reserve 必须能被独立调用（先扣再花），而不是事后记账。"""
+        b = Budget(max_llm_calls=3, max_seconds=0)
+        b.reserve("x", calls=3)
+        assert b.remaining_calls == 0
+        assert not b.can_afford("y")
+
+    def test_first_reason_wins(self):
+        """只记第一次耗尽的原因，后续是同一根因的回声。"""
+        b = Budget(max_llm_calls=1, max_seconds=0)
+        b.reserve("planner")
+        b.can_afford("search")
+        b.can_afford("verifier")
+        assert "planner" not in b.exhausted_reason  # 记的是 search 那次
+        assert "search" in b.exhausted_reason
+
+    def test_unlimited(self):
+        b = unlimited()
+        b.reserve("x", calls=10_000)
+        assert b.can_afford()
+        assert not b.exhausted
+
+    def test_snapshot_shape(self):
+        b = Budget(max_llm_calls=5, max_seconds=10)
+        b.reserve("planner")
+        snap = b.snapshot()
+        assert snap["llm_calls"] == 1
+        assert snap["spent_by"] == {"planner": 1}
+        assert snap["exhausted"] is False
+
+
+# ============================================================
+#                        AgentLoop
+# ============================================================
+class _P:
+    """最小 Passage 替身（build_evidence_block 只用这几个属性）。"""
+
+    def __init__(self, text, title="T", url="http://e.com", score=0.9,
+                 layer="L4_web"):
+        self.text, self.title, self.url = text, title, url
+        self.score, self.layer = score, layer
+        self.metadata = {}
+
+
+@pytest.fixture()
+def loop_mod():
+    from src.pipeline import agent_loop
+    return agent_loop
+
+
+class TestAgentLoop:
+    def test_planner_parses_qa_pairs(self, loop_mod, monkeypatch):
+        monkeypatch.setattr(loop_mod, "llm_complete", lambda *_a, **_k: (
+            "<q1>苹果CEO是谁</q1><a1>蒂姆·库克</a1>"
+            "<q2>他的出生地</q2><a2>unkown</a2>"
+            "<predicted_answer>unkown</predicted_answer>"
+        ))
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [], budget=unlimited(),
+                                  max_hops=0)
+        state, stats = loop.run("苹果CEO的出生地")
+        assert stats.planner_ok
+        assert len(state.trajectory) == 2
+        # ⚠️ 是 2 而不是 1：q1 虽然被 planner 答成"蒂姆·库克"，
+        # 但那只是记忆猜测（source=planner），仍需检索核实，
+        # 所以两条都在工作队列里。见 Hop.grounded。
+        assert len(state.open_hops) == 2
+        assert len(state.unverified_hops) == 1        # q1 有猜测答案
+        # predicted_answer 是 unkown → 不该被当成结论存下来
+        assert state.predicted_answer == ""
+
+    def test_planner_failure_still_leaves_a_slot(self, loop_mod, monkeypatch):
+        """planner 挂掉时必须留一个以原问题为内容的空槽位。
+
+        留空 trajectory 会让 Search Agent 判定"没事可做"，
+        loop 静默退化成 baseline —— 最坏的一种失败（无声）。
+        """
+        def boom(*_a, **_k):
+            raise RuntimeError("api down")
+
+        monkeypatch.setattr(loop_mod, "llm_complete", boom)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [], budget=unlimited(),
+                                  max_hops=0)
+        state, stats = loop.run("原问题")
+        assert not stats.planner_ok
+        assert len(state.trajectory) == 1
+        assert state.trajectory[0].question == "原问题"
+
+    def test_full_loop_resolves_slot(self, loop_mod, monkeypatch):
+        """端到端：planner 留空槽 → search 给 query → 蒸馏 → update 填上。"""
+        calls: list[str] = []
+
+        def fake(stage, _prompt, **_k):
+            calls.append(stage)
+            if stage == "planner":
+                return "<q1>库克出生地</q1><a1>unkown</a1>"
+            if stage == "search_agent":
+                # 第一次给 query，之后收工（否则会跑满 max_hops）
+                n = calls.count("search_agent")
+                return "<search>蒂姆库克 出生地</search>" if n == 1 else "<end>"
+            if stage == "summary_extract":
+                return "<evidence>蒂姆·库克出生于阿拉巴马州罗伯茨代尔 [1]</evidence>"
+            if stage == "update_agent":
+                return '{"op": "UPDATE", "index": 1, "answer": "阿拉巴马州罗伯茨代尔"}'
+            return ""
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(
+            lambda q, top_k=5: [_P("蒂姆·库克 1960 年生于阿拉巴马州")],
+            budget=unlimited(), max_hops=3,
+        )
+        state, stats = loop.run("库克的出生地")
+        assert stats.hops == 1
+        assert stats.distilled >= 1
+        assert state.trajectory[0].answer == "阿拉巴马州罗伯茨代尔"
+        assert state.complete
+
+    def test_update_index_is_one_based(self, loop_mod, monkeypatch):
+        """LLM 给 1-based，KnowledgeState 用 0-based —— 必须减 1。
+
+        这类 off-by-one 极其隐蔽：不报错，只是默默把答案写到**错误的
+        那一行**。所以专门用两个槽位来钉死它。
+
+        ⚠️ 这里**不能**传 seed_passages：seed 路径（`_resolve_open_hop_with`）
+        会直接填第一个空槽位、绕过 Update Agent，那样就测不到索引转换了。
+        """
+        n = {"i": 0}
+
+        def fake(stage, _p, **_k):
+            if stage == "planner":
+                return ("<q1>第一个</q1><a1>unkown</a1>"
+                        "<q2>第二个</q2><a2>unkown</a2>")
+            if stage == "search_agent":
+                n["i"] += 1
+                return "<search>某个查询</search>" if n["i"] == 1 else "<end>"
+            if stage == "summary_extract":
+                return "<evidence>事实X</evidence>"
+            if stage == "update_agent":
+                return '{"op":"UPDATE","index":2,"answer":"给第二条的"}'
+            return ""
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [_P("原文")],
+                                  budget=unlimited(), max_hops=2)
+        state, _ = loop.run("Q")
+        # index=2 → 必须落在第 2 条（0-based 的 [1]），第 1 条保持未解出
+        assert state.trajectory[1].answer == "给第二条的"
+        assert not state.trajectory[0].resolved
+
+    def test_seed_passages_fill_slot_without_extra_hop(self, loop_mod,
+                                                      monkeypatch):
+        """主链路已召回的证据要先用一次，别浪费了还多烧一跳。"""
+        def fake(stage, _p, **_k):
+            if stage == "planner":
+                return "<q1>某个子问题</q1><a1>unkown</a1>"
+            if stage == "summary_extract":
+                return "<evidence>seed 里就有的事实</evidence>"
+            if stage == "search_agent":
+                return "<end>"
+            return ""
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [_P("不该被调用")],
+                                  budget=unlimited(), max_hops=2)
+        state, stats = loop.run("Q", seed_passages=[_P("主链路的证据原文")])
+        assert stats.hops == 0                       # 零额外检索
+        assert state.trajectory[0].answer == "seed 里就有的事实"
+        assert state.complete
+
+    def test_no_info_is_not_written_back(self, loop_mod, monkeypatch):
+        """蒸馏判定"无有效信息"→ 不得写进 trajectory。
+
+        写进去等于把"没找到"伪装成一条事实，会污染后续所有推理。
+        """
+        def fake(stage, _p, **_k):
+            if stage == "planner":
+                return "<q1>q</q1><a1>unkown</a1>"
+            if stage == "search_agent":
+                return "<end>"
+            if stage == "summary_extract":
+                return "<evidence>无有效信息</evidence>"
+            return ""
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [_P("无关内容")],
+                                  budget=unlimited(), max_hops=1)
+        state, stats = loop.run("Q", seed_passages=[_P("无关")])
+        assert stats.no_info >= 1
+        assert stats.distilled == 0
+        assert not state.trajectory[0].resolved
+
+    def test_repeat_query_redirects_then_stops(self, loop_mod, monkeypatch):
+        """Search Agent 反复给同一个 query → 先改去检索未解决的子问题，
+        确实无角度可试才停。
+
+        【契约变更说明】此前行为是"检测到重复立即停 loop"。99 题实测
+        证明那是方向性错误：loop 有 60% 的题被 max_hops 掐停、只有
+        10/99 自然收敛，说明它停下来时**远没到信息够了**，只是想不出
+        新角度 —— 此时停 loop 等于把"规划能力不足"误判成"信息已充分"。
+        而且去重判据加强后（覆盖度判据把命中率从 0/58 提到 6/58），
+        若命中就停，加强判据反而会让 loop 更早退出、收益倒退。
+        """
+        def fake(stage, _p, **_k):
+            if stage == "planner":
+                return "<q1>q</q1><a1>unkown</a1>"
+            if stage == "search_agent":
+                return "<search>同一个查询</search>"    # 永远给同一个
+            if stage == "summary_extract":
+                return "<evidence>无有效信息</evidence>"
+            return ""
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [_P("x")],
+                                  budget=unlimited(), max_hops=5)
+        _, stats = loop.run("Q")
+        # 仍必须**有界**终止：会改目标不等于可以无限打转
+        assert stats.stop_reason == "repeat"
+        assert stats.hops <= 5
+
+    def test_budget_exhaustion_stops_gracefully(self, loop_mod, monkeypatch):
+        """预算耗尽 → 停止迭代但**不抛异常**，仍返回可用 state。"""
+        monkeypatch.setattr(loop_mod, "llm_complete",
+                            lambda *_a, **_k: "<q1>q</q1><a1>unkown</a1>")
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [_P("x")],
+                                  budget=Budget(max_llm_calls=1, max_seconds=0),
+                                  max_hops=3)
+        state, stats = loop.run("Q")
+        assert stats.stop_reason == "budget"
+        assert state.question == "Q"               # 仍是可用对象
+
+    def test_retrieve_failure_does_not_kill_loop(self, loop_mod, monkeypatch):
+        """某一跳检索抛异常 → 继续下一跳，不整体失败。"""
+        def fake(stage, _p, **_k):
+            if stage == "planner":
+                return "<q1>q</q1><a1>unkown</a1>"
+            if stage == "search_agent":
+                n = getattr(fake, "n", 0) + 1
+                fake.n = n
+                return f"<search>查询{n}</search>" if n <= 2 else "<end>"
+            return ""
+
+        def boom(_q, top_k=5):
+            raise RuntimeError("network down")
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(boom, budget=unlimited(), max_hops=3)
+        state, stats = loop.run("Q")
+        assert stats.hops == 2                     # 两跳都试过了
+        assert state.question == "Q"
+
+    def test_unparsable_decision_stops_conservatively(self, loop_mod,
+                                                     monkeypatch):
+        """Search Agent 输出无法解析 → 保守停止，别瞎猜一个 query。"""
+        def fake(stage, _p, **_k):
+            if stage == "planner":
+                return "<q1>q</q1><a1>unkown</a1>"
+            return "我觉得应该再搜一下……"          # 既无 <search> 也无 <end>
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [_P("x")],
+                                  budget=unlimited(), max_hops=3)
+        _, stats = loop.run("Q")
+        assert stats.hops == 0
+        assert stats.stop_reason == "unparsable"
+
+    def test_update_agent_failure_falls_back_to_heuristic(self, loop_mod,
+                                                         monkeypatch):
+        """Update Agent 挂了 → 蒸馏结果不能白丢，用启发式填第一个空槽。"""
+        def fake(stage, _p, **_k):
+            if stage == "planner":
+                return "<q1>q</q1><a1>unkown</a1>"
+            if stage == "search_agent":
+                return "<end>"
+            if stage == "summary_extract":
+                return "<evidence>关键事实</evidence>"
+            if stage == "update_agent":
+                raise RuntimeError("down")
+            return ""
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [_P("x")],
+                                  budget=unlimited(), max_hops=1)
+        state, _ = loop.run("Q", seed_passages=[_P("seed 原文")])
+        assert state.trajectory[0].answer == "关键事实"
+
+    def test_noop_falls_back_to_literal_confirmation(self, loop_mod,
+                                                    monkeypatch):
+        """Update Agent 判 NOOP，但蒸馏的事实明显印证了未核实的槽位
+        → 零成本字面匹配必须把它救回来，否则那一跳的钱就白付了。
+        """
+        def fake(stage, _p, **_k):
+            if stage == "planner":
+                return "<q1>苹果CEO是谁</q1><a1>蒂姆·库克</a1>"
+            if stage == "search_agent":
+                return "<end>"
+            if stage == "summary_extract":
+                return "<evidence>蒂姆·库克自2011年起任苹果公司CEO [1]</evidence>"
+            if stage == "update_agent":
+                return '{"op": "NOOP"}'      # 误判为"重复内容"
+            return ""
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [_P("x")],
+                                  budget=unlimited(), max_hops=1)
+        state, stats = loop.run("Q", seed_passages=[_P("库克 苹果 CEO 原文")])
+        assert state.trajectory[0].grounded       # 被救回来了
+        assert state.complete
+        assert stats.hops == 0                   # 且没有多烧检索
+
+    def test_max_hops_is_respected(self, loop_mod, monkeypatch):
+        """永远说"还要搜"的模型也必须被跳数上限挡住。"""
+        n = {"i": 0}
+
+        def fake(stage, _p, **_k):
+            if stage == "planner":
+                return "<q1>q</q1><a1>unkown</a1>"
+            if stage == "search_agent":
+                n["i"] += 1
+                return f"<search>不同的查询 {n['i']}</search>"
+            return "<evidence>无有效信息</evidence>"
+
+        monkeypatch.setattr(loop_mod, "llm_complete", fake)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [_P("x")],
+                                  budget=unlimited(), max_hops=2)
+        _, stats = loop.run("Q")
+        assert stats.hops == 2
+        assert stats.stop_reason == "max_hops"
+
+
+# ============================================================
+#                        Browser
+# ============================================================
+class TestBrowser:
+    def test_should_fetch_filters(self):
+        from src.tools.browser import should_fetch
+        assert should_fetch("https://zh.wikipedia.org/wiki/Apple")
+        assert not should_fetch("https://x.com/a.pdf")
+        assert not should_fetch("https://x.com/v.mp4?t=1")
+        assert not should_fetch("ftp://x.com/a")
+        assert not should_fetch("")
+
+    def test_extract_drops_boilerplate(self):
+        """正文抽取必须去掉 script/style/nav/footer。"""
+        from src.tools.browser import extract_main_text
+        html = """<html><head><style>.a{color:red}</style>
+        <script>var x=1;</script></head><body>
+        <nav>首页 关于 联系</nav>
+        <article><p>蒂姆·库克出生于阿拉巴马州罗伯茨代尔。</p>
+        <p>他于 2011 年成为苹果公司 CEO。</p></article>
+        <footer>版权所有 2026</footer></body></html>"""
+        text = extract_main_text(html, url="http://e.com")
+        assert "罗伯茨代尔" in text
+        assert "var x" not in text
+        assert "color:red" not in text
+
+    def test_extract_never_raises_on_garbage(self):
+        """抽取器面对任何输入都不能抛异常（调用方不写 try/except）。"""
+        from src.tools.browser import extract_main_text
+        for bad in ("", "<<<>>>", "\x00\x01", "not html at all", "<div"):
+            assert isinstance(extract_main_text(bad), str)
+
+    def test_truncate_respects_boundary(self):
+        """按段落/句号边界截断，不切半句。"""
+        from src.tools.browser import _truncate
+        text = "。".join(f"第{i}句话内容" for i in range(200))
+        out = _truncate(text, 100)
+        assert len(out) <= 100
+        assert not out.endswith("第")        # 没有切在词中间
+
+    def test_truncate_hard_cuts_when_no_boundary(self):
+        """整段没有任何边界符 → 硬截，但不能返回空。"""
+        from src.tools.browser import _truncate
+        out = _truncate("x" * 500, 100)
+        assert len(out) == 100
+
+    def test_fetch_many_empty_input(self):
+        from src.tools.browser import fetch_many
+        assert fetch_many([]) == {}
+        assert fetch_many(["ftp://x", "a.pdf"]) == {}
+
+    def test_fetch_many_batch_timeout_is_actually_enforced(self, monkeypatch):
+        """整批墙钟必须**真的**生效 —— 曾被 `with` 语句静默架空。
+
+        【这是实测到的真 bug，不是假想】
+        原实现写成 `with ThreadPoolExecutor(...) as ex:`，而
+        `Executor.__exit__` 调的是 `shutdown(wait=True)` ——
+        `as_completed` 按时抛了超时，紧接着退出 `with` 时又**阻塞到
+        所有线程跑完**，省下的时间原样还回去。
+
+        实测（预算 2s）：as_completed 在 2.01s 抛超时，
+        但整个 fetch_many 返回时已经 10.01s。
+
+        真实后果：传 `batch_timeout=6.0` 实测跑了 8.19s，
+        叠加检索的 3.16s 后共 11.34s，超过 L4 自己的 8s 预算 →
+        上层判"放弃联网"，这一跳付了钱却拿不到任何联网证据
+        （99 题评测早期 17 次联网有 4 次、24% 这样被丢掉，救回 0 次）。
+
+        用假的 fetch_page 而非真实网络：这里要钉死的是**墙钟语义**，
+        掺入网络波动就测不准了。
+        """
+        import time as _t
+
+        import src.tools.browser as B
+
+        delays = {"http://fast1": 0.05, "http://fast2": 0.05,
+                  "http://slow": 5.0}
+
+        def fake_fetch(url, *, timeout=8, max_chars=4000):
+            _t.sleep(delays[url])
+            return f"text-{url}"
+
+        monkeypatch.setattr(B, "fetch_page", fake_fetch)
+        t0 = _t.perf_counter()
+        out = B.fetch_many(list(delays), max_pages=3, batch_timeout=1.0)
+        dt = _t.perf_counter() - t0
+
+        assert dt < 2.5, (
+            f"batch_timeout=1.0 却耗时 {dt:.2f}s —— 墙钟被架空了"
+            f"（最可能的原因：又改回了 `with ThreadPoolExecutor`）")
+        # 快的两个应当照常收下：超时是"放弃未完成的"，不是"整批作废"
+        assert set(out) == {"http://fast1", "http://fast2"}, (
+            f"已完成的页面必须保留，实际 {sorted(out)}")
+
+    def test_l4_fetch_budget_leaves_room_for_search(self):
+        """抓取预算 + 检索最坏耗时必须**装得进** L4 自己的预算。
+
+        为什么要用一条测试钉死这个算术关系：抓取发生在
+        `L4WebLayer.search()` **内部**、web_search 之后**串行**执行，
+        所以这一层的总耗时是两者之和：
+
+            L4 总耗时 = web_search + fetch_many
+
+        原取值 6.0 是按"8s 主预算 + 1.5s 宽限"算的，但那个参照错了 ——
+        宽限期是给**整层**的，不能拿来给子步骤加预算。实测检索最坏
+        3.16s，3.16 + 6.0 = 9.16s > 8s，于是 L4 超预算、上层判定
+        "放弃联网"，**整跳的联网证据全部作废**（实测 24% 的联网这样
+        被丢掉）。
+
+        这里留 3.2s 给检索：是实测 5 个 query 的最坏值。
+        """
+        from src.rag import config as rag_config
+
+        worst_search = 3.2      # 实测最坏检索耗时（冷缓存，Tavily）
+        total = worst_search + rag_config.L4_FETCH_TIMEOUT
+        assert total <= rag_config.L4_TIMEOUT_SEC, (
+            f"检索最坏 {worst_search}s + 抓取上限 "
+            f"{rag_config.L4_FETCH_TIMEOUT}s = {total}s，"
+            f"超过 L4 预算 {rag_config.L4_TIMEOUT_SEC}s → "
+            f"会导致整层被判超时、联网证据全部作废")
+
+
+# ============================================================
+#                    动态层调度（Router）
+# ============================================================
+class TestDynamicRoute:
+    def test_session_reference_drops_wiki(self):
+        """"刚才我问的" 在维基里必然查不到，却会挤占证据预算。"""
+        from src.rag.router import route
+        layers = route("刚才我问的那个问题是什么")
+        assert "L2_wiki" not in layers
+        assert "L3_history" in layers
+
+    def test_ascii_query_drops_history(self):
+        """英文短 query 不可能命中中文历史对话层。"""
+        from src.rag.router import route
+        layers = route("numpy argsort usage")
+        assert "L3_history" not in layers
+
+    def test_normal_query_keeps_full_fanout(self):
+        """没有明确信号时保持原有全扇出 —— 保证不劣于改造前。"""
+        from src.rag.router import route
+        layers = route("中国一共有多少个省份")
+        assert set(layers) == {"L2_wiki", "L3_history", "L5_kg"}
+
+    def test_never_returns_empty(self):
+        """任何输入都不能把层裁空 —— 零证据比多查一层的代价大得多。"""
+        from src.rag.router import route
+        for q in ("刚才", "a", "", "出生", "刚才你说的出生 abc",
+                  "上次我问的 numpy 出生地"):
+            assert route(q), q
+
+    def test_time_sensitive_still_gets_web(self):
+        """时效 query 无论怎么裁都必须保住 L4。"""
+        from src.rag.router import route
+        assert "L4_web" in route("今天的天气怎么样")
+
+
+# ============================================================
+#              推理模型空答案的自动补救
+# ============================================================
+class TestEmptyContentRetry:
+    """`content or ""` 静默吞掉预算截断 —— 这是个真 bug。
+
+    推理模型的 `reasoning_content` 与 `content` 共享同一份 max_tokens。
+    难题上思维链先写满预算，正文就没余量了，于是 finish_reason='length'
+    且 content 为空。静默返回 "" 让调用方无法区分"模型没话说"与
+    "预算不够没轮到输出"，而两者的正确处置完全相反。
+
+    实测代价：历史评测文件空答案率 22%~100%，空答案被判为答错，
+    且**越难的题越容易中招** —— 而难题正是多跳的主战场。
+    """
+
+    @staticmethod
+    def _fake_resp(content, finish_reason="stop", reasoning=0):
+        class _D:
+            reasoning_tokens = reasoning
+        class _U:
+            completion_tokens_details = _D()
+        class _M:
+            def __init__(s, c): s.content = c
+        class _C:
+            def __init__(s, c, fr): s.message, s.finish_reason = _M(c), fr
+        class _R:
+            def __init__(s, c, fr): s.choices, s.usage = [_C(c, fr)], _U()
+        return _R(content, finish_reason)
+
+    def test_length_truncation_triggers_retry(self, monkeypatch):
+        """finish_reason='length' + 空 content → 放大预算重试。"""
+        from src.core import llm_client as mod
+        calls = []
+
+        class _Comp:
+            def create(self, **kw):
+                calls.append(kw.get("max_tokens"))
+                if len(calls) == 1:
+                    return TestEmptyContentRetry._fake_resp(
+                        "", "length", reasoning=600)
+                return TestEmptyContentRetry._fake_resp("真正的答案")
+
+        class _Chat:
+            completions = _Comp()
+
+        class _Client:
+            chat = _Chat()
+
+        monkeypatch.setattr(mod, "OpenAI", lambda **kw: _Client(),
+                            raising=False)
+        import sys, types
+        fake = types.ModuleType("openai")
+        fake.OpenAI = lambda **kw: _Client()
+        monkeypatch.setitem(sys.modules, "openai", fake)
+
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 600},
+            base_url="http://x", api_key_env="",
+        )
+        assert out == "真正的答案"
+        # 契约已变更：补救重试**沿用原预算**，靠指令抑制推理，而非放大。
+        # 放大这条路实测走不通（8000 仍为空且慢 3~8 倍），详见
+        # models_config 里"抑制推理重试"一节。
+        assert calls == [600, 600], f"补救重试不该放大预算，实际 {calls}"
+
+    def test_stop_with_empty_does_not_retry(self, monkeypatch):
+        """finish_reason='stop' 而 content 为空 → 模型主动不输出。
+
+        实测见过 reasoning_tokens=7106 后仍返回空。这不是预算问题，
+        重试纯属白烧一次调用。
+        """
+        from src.core import llm_client as mod
+        calls = []
+
+        class _Comp:
+            def create(self, **kw):
+                calls.append(kw.get("max_tokens"))
+                return TestEmptyContentRetry._fake_resp(
+                    "", "stop", reasoning=7106)
+
+        class _Chat:
+            completions = _Comp()
+
+        class _Client:
+            chat = _Chat()
+
+        import sys, types
+        fake = types.ModuleType("openai")
+        fake.OpenAI = lambda **kw: _Client()
+        monkeypatch.setitem(sys.modules, "openai", fake)
+
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 600},
+            base_url="http://x", api_key_env="",
+        )
+        assert out == ""
+        assert len(calls) == 1, "stop 不该重试"
+
+    def test_normal_content_passes_through(self, monkeypatch):
+        """正常返回不受影响 —— 补救逻辑不能有副作用。"""
+        from src.core import llm_client as mod
+        calls = []
+
+        class _Comp:
+            def create(self, **kw):
+                calls.append(1)
+                return TestEmptyContentRetry._fake_resp("正常答案")
+
+        class _Chat:
+            completions = _Comp()
+
+        class _Client:
+            chat = _Chat()
+
+        import sys, types
+        fake = types.ModuleType("openai")
+        fake.OpenAI = lambda **kw: _Client()
+        monkeypatch.setitem(sys.modules, "openai", fake)
+
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 600},
+            base_url="http://x", api_key_env="",
+        )
+        assert out == "正常答案"
+        assert len(calls) == 1
+
+    def test_curb_retry_does_not_enlarge_budget(self, monkeypatch):
+        """补救重试**不得放大 max_tokens** —— 放大这条路已被实测推翻。
+
+        原逻辑是"预算不够就给 3 倍"，但"思维链长度跟随预算而非题目难度"，
+        给多少想多少，永远追不上：
+            1200→空(75.7s)  2500→空  6000→空(192.2s)  8000→空(117.9s)
+        99 题评测里 48 次放大全部打到上限 8000，27 次仍为空。
+        所以现在沿用原预算，改用指令抑制推理。
+        """
+        from src.core import llm_client as mod
+        calls = []
+
+        class _Comp:
+            def create(self, **kw):
+                calls.append(kw.get("max_tokens"))
+                if len(calls) == 1:
+                    return TestEmptyContentRetry._fake_resp("", "length", 2500)
+                return TestEmptyContentRetry._fake_resp("无法确定")
+
+        class _Chat:
+            completions = _Comp()
+
+        class _Client:
+            def __init__(s, **kw): s.chat = _Chat()
+
+        import sys, types
+        fake = types.ModuleType("openai")
+        fake.OpenAI = _Client
+        monkeypatch.setitem(sys.modules, "openai", fake)
+
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 2500},
+            base_url="http://x", api_key_env="",
+        )
+        assert out == "无法确定"
+        assert len(calls) == 2, f"应补救重试一次，实际 {calls}"
+        assert calls[1] == calls[0] == 2500, (
+            f"补救重试不该放大预算，实际 {calls}")
+
+    def test_curb_retry_appends_hint_to_user_message(self, monkeypatch):
+        """抑制指令要落在**最后一条 user 消息**里，不新增消息。
+
+        部分 provider 对连续同角色消息或非 user 结尾有校验，
+        改写最后一条 user 内容最不易触发差异。
+        """
+        from src.configs.models_config import CURB_RETRY_HINT
+        from src.core import llm_client as mod
+        seen = []
+
+        class _Comp:
+            def create(self, **kw):
+                seen.append(kw.get("messages"))
+                if len(seen) == 1:
+                    return TestEmptyContentRetry._fake_resp("", "length", 900)
+                return TestEmptyContentRetry._fake_resp("ok")
+
+        class _Chat:
+            completions = _Comp()
+
+        class _Client:
+            def __init__(s, **kw): s.chat = _Chat()
+
+        import sys, types
+        fake = types.ModuleType("openai")
+        fake.OpenAI = _Client
+        monkeypatch.setitem(sys.modules, "openai", fake)
+
+        orig = [{"role": "user", "content": "原始问题"}]
+        mod._call_openai(model="m", messages=orig, temperature=0.0,
+                         extra={"max_tokens": 900},
+                         base_url="http://x", api_key_env="")
+        assert len(seen) == 2
+        assert len(seen[1]) == len(orig), "不该新增消息，只改写最后一条 user"
+        assert CURB_RETRY_HINT.strip() in seen[1][-1]["content"]
+        assert "原始问题" in seen[1][-1]["content"], "原始内容不能被丢掉"
+        assert orig[0]["content"] == "原始问题", (
+            "不得就地修改调用方传入的 messages（会污染上层复用的对话）")
+
+    def test_curb_retry_keeps_timeout_and_no_nested_retries(self, monkeypatch):
+        """补救重试**不放宽 timeout**，且不叠 max_retries。
+
+        放宽 timeout 是放大预算时代的产物：那时重试要生成更多 token，
+        不放宽必然超时。现在抑制推理后耗时反而更短（117.9s → 13.7s），
+        放宽就成了纯风险 —— 它会和 max_retries 形成乘法爆炸：
+            90s × 3 × 1.5 = 405s，再 ×2 = 810s
+        """
+        from src.core import llm_client as mod
+        seen = []
+
+        class _Comp:
+            def __init__(s, tmo, mr): s.tmo, s.mr = tmo, mr
+            def create(s, **kw):
+                seen.append((s.tmo, s.mr))
+                if len(seen) == 1:
+                    return TestEmptyContentRetry._fake_resp("", "length", 900)
+                return TestEmptyContentRetry._fake_resp("ok")
+
+        class _Chat:
+            def __init__(s, tmo, mr): s.completions = _Comp(tmo, mr)
+
+        class _Client:
+            def __init__(s, **kw):
+                s.chat = _Chat(kw.get("timeout"), kw.get("max_retries"))
+
+        import sys, types
+        fake = types.ModuleType("openai")
+        fake.OpenAI = _Client
+        monkeypatch.setitem(sys.modules, "openai", fake)
+
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 900, "timeout": 90},
+            base_url="http://x", api_key_env="",
+        )
+        assert out == "ok"
+        retry_tmo, retry_mr = seen[1]
+        assert retry_tmo == seen[0][0], (
+            f"补救重试不该放宽 timeout（首次 {seen[0][0]}，重试 {retry_tmo}）")
+        assert retry_mr == 0, (
+            f"重试本身是补救调用，不该再叠 max_retries（实际 {retry_mr}），"
+            f"否则耗时翻倍")
+
+
+class TestDecideEmptyFallback:
+    """决策调用返回空时，不该静默停掉整个 loop。
+
+    这是"空内容"bug 的**第三张面孔**：`_decide` 原先把
+    "LLM 返回空"（基建故障）和"输出无法解析"（模型跑偏）
+    归为同一类，都停止 loop。后果是 loop 明明还有预算、还没收敛，
+    却因一次失败的调用停在第 1 跳。
+    实测：18 次空返回，agentloop 有 3 题 hops=1 且 0/3 全错，
+    而自然收敛到 2~3 跳的题胜率 75%。
+    """
+
+    def _loop(self, raw):
+        from src.pipeline.agent_loop import AgentLoop
+        import src.pipeline.agent_loop as mod
+        lp = AgentLoop(retrieve_fn=lambda q, top_k=5: [])
+        mod.llm_complete = lambda stage, prompt, **kw: raw
+        return lp
+
+    def test_empty_falls_back_to_open_hop(self, monkeypatch):
+        import src.pipeline.agent_loop as mod
+        from src.pipeline.agent_loop import AgentLoop, LoopStats
+        from src.pipeline.knowledge import KnowledgeState
+
+        monkeypatch.setattr(mod, "llm_complete",
+                            lambda stage, prompt, **kw: "")
+        lp = AgentLoop(retrieve_fn=lambda q, top_k=5: [])
+        st = KnowledgeState(question="Q")
+        from src.pipeline.knowledge import Hop
+        # 未 grounded 的开放槽位：有子问题、无答案
+        st.trajectory.append(Hop(question="谁写了这本书？"))
+        stats = LoopStats()
+
+        nq = lp._decide(st, stats)
+        # `_decide` 现在返回 Action（动作空间从"只能再搜一次"扩到
+        # "再搜 / 深读页面"），回退语义不变：仍是去搜那个未解决的子问题。
+        assert nq is not None and nq.kind == "search", f"实际 {nq!r}"
+        assert nq.payload == "谁写了这本书？", (
+            f"决策返回空时应回退到未解决的子问题，实际 {nq!r}")
+        assert not stats.stop_reason, (
+            f"回退成功就不该留 stop_reason，实际 {stats.stop_reason!r}")
+
+    def test_empty_without_open_hop_stops_with_distinct_reason(
+            self, monkeypatch):
+        """无可回退时才停 —— 但 stop_reason 必须能和"模型判定收敛"区分。"""
+        import src.pipeline.agent_loop as mod
+        from src.pipeline.agent_loop import AgentLoop, LoopStats
+        from src.pipeline.knowledge import KnowledgeState
+
+        monkeypatch.setattr(mod, "llm_complete",
+                            lambda stage, prompt, **kw: "")
+        lp = AgentLoop(retrieve_fn=lambda q, top_k=5: [])
+        stats = LoopStats()
+        assert lp._decide(KnowledgeState(question="Q"), stats) is None
+        assert stats.stop_reason == "decide_empty", (
+            f"空返回是基建故障，不能和 'end'/'unparsable' 混为一谈，"
+            f"实际 {stats.stop_reason!r}")
+
+    def test_end_tag_still_means_converged(self, monkeypatch):
+        import src.pipeline.agent_loop as mod
+        from src.pipeline.agent_loop import AgentLoop, LoopStats
+        from src.pipeline.knowledge import KnowledgeState
+
+        monkeypatch.setattr(mod, "llm_complete",
+                            lambda stage, prompt, **kw: "<end/>")
+        lp = AgentLoop(retrieve_fn=lambda q, top_k=5: [])
+        stats = LoopStats()
+        assert lp._decide(KnowledgeState(question="Q"), stats) is None
+        assert stats.stop_reason == "end"
+
+
+class TestStrictJudge:
+    """抽取式严格判分。
+
+    宽松"包含"判分在短数字 gold 上假阳性极高：GAIA L1/L2 40 题里
+    25% 的 gold 是 1~2 位数字，一段 400 字回答出现孤立的 "6" 就判对。
+    这类偏差**不是随机噪声，而是系统性偏向答得长的一方** ——
+    证据越多、行文越长，蹦出孤立数字的概率越高，会凭空抬高多跳 arm。
+    """
+
+    def test_citation_marker_is_not_an_answer(self):
+        """真实假阳性 GAIA-062：回答说"无法回答"，却被句尾 [6] 判对。"""
+        from evals.datasets import judge
+        ans = "根据资料，**无法回答**该问题 [6]。"
+        assert judge(ans, "6") is True, "宽松口径确实会误判（这是问题本身）"
+        assert judge(ans, "6", strict=True) is False, \
+            "严格口径必须剥掉引用标注并识别拒答"
+
+    def test_extracted_short_answer_wins(self):
+        from evals.datasets import judge, extract_final_answer
+        ans = "正文里恰好出现了 6 这个数字，但结论不同。\nAnswer: 12"
+        assert extract_final_answer(ans) == "12"
+        assert judge(ans, "6", strict=True) is False, \
+            "有短答案时必须只看短答案，不能被正文里的数字救活"
+
+    def test_refusal_never_scores(self):
+        from evals.datasets import judge
+        assert judge("无法确定，资料只提到 doc 6 的界面。", "6",
+                     strict=True) is False
+
+    def test_correct_answer_still_passes(self):
+        from evals.datasets import judge
+        assert judge("推理过程略。\nAnswer: 6", "6", strict=True) is True
+        assert judge("他获奖那年 55 岁[2,5]。\nAnswer: 55", "55",
+                     strict=True) is True
+
+    def test_numeric_boundary_kept(self):
+        """gold=41 不能被 2041 命中 —— 两套口径都要守住。"""
+        from evals.datasets import judge
+        ans = "发生在2041年。\nAnswer: 2041"
+        assert judge(ans, "41") is False
+        assert judge(ans, "41", strict=True) is False
+
+    def test_followup_block_does_not_hide_answer(self):
+        """生产 prompt 会在正文后追加 ###FOLLOWUP### 区块。
+
+        它会把 `Answer:` 行挤到非末尾位置。实测冒烟里 2/4 抽取失败
+        全是这个原因 —— 抽不到就退回全文口径，等于严格判分失效。
+        """
+        from evals.datasets import extract_final_answer
+        ans = "推理略。\nAnswer: 6\n\n###FOLLOWUP###\nBERT 有几个头？"
+        assert extract_final_answer(ans) == "6"
+
+    def test_parenthetical_explanation_trimmed(self):
+        """模型常写 "Answer: 6 层（BERT base 为 12 层）" —— 括号后是解释。"""
+        from evals.datasets import extract_final_answer
+        ans = "略。\nAnswer: 6 层（BERT base 为 12 层，原版为 6 层）"
+        assert extract_final_answer(ans) == "6 层"
+
+    def test_chinese_answer_label(self):
+        from evals.datasets import extract_final_answer
+        assert extract_final_answer("略。\n最终答案：北京") == "北京"
+
+
+class TestReasoningSalvage:
+    """空 content 时**先回收思维链**，比放大 max_tokens 更对症。
+
+    【为什么需要这条路】99 题评测里触发 75 次放大重试，全部撞到上限
+    8000，仍有 23 次为空。而逐步加码的历史证明"给够预算"无解：
+        max_tokens=2500 → reasoning 顶到 2500
+        max_tokens=6000 → reasoning 顶到 6000
+    思维链长度**跟着预算走**，不是题目难度决定的固定值。
+
+    【关键观察】content='' 时 reasoning_content 里躺着完整推理，
+    结论往往已推出，只差最后一句没预算写。回灌后模型不再重新推导，
+    思维链从 4217 字收缩到 116 token。
+
+    【实测】回收 10s；放大到 8000 要 75s 且失败。
+    """
+
+    @staticmethod
+    def _resp(content, finish_reason="stop", reasoning=0, reasoning_content=""):
+        class _D:
+            reasoning_tokens = reasoning
+
+        class _U:
+            completion_tokens_details = _D()
+
+        class _M:
+            def __init__(s, c, rc):
+                s.content, s.reasoning_content = c, rc
+
+        class _C:
+            def __init__(s, c, fr, rc):
+                s.message, s.finish_reason = _M(c, rc), fr
+
+        class _R:
+            def __init__(s, c, fr, rc):
+                s.choices, s.usage = [_C(c, fr, rc)], _U()
+
+        return _R(content, finish_reason, reasoning_content)
+
+    def _patch(self, monkeypatch, responses):
+        """按序返回预设响应，并记录每次调用的 messages / max_tokens。"""
+        calls = []
+
+        class _Comp:
+            def create(s, **kw):
+                calls.append(kw)
+                return responses[min(len(calls) - 1, len(responses) - 1)]
+
+        class _Chat:
+            def __init__(s): s.completions = _Comp()
+
+        class _Client:
+            def __init__(s, **kw): s.chat = _Chat()
+
+        import sys, types
+        fake = types.ModuleType("openai")
+        fake.OpenAI = _Client
+        monkeypatch.setitem(sys.modules, "openai", fake)
+        return calls
+
+    def test_salvage_tried_before_curb_retry(self, monkeypatch):
+        """回收必须**先于**第二级补救 —— 实测快且更对症（10s）。"""
+        from src.core import llm_client as mod
+        calls = self._patch(monkeypatch, [
+            self._resp("", "length", 1200, "推导过程……答案是 47"),
+            self._resp("第47天铺满。"),
+        ])
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 1200},
+            base_url="http://x", api_key_env="",
+        )
+        assert out == "第47天铺满。"
+        assert len(calls) == 2, "应只用 2 次调用（原始 + 回收），不该走第二级补救"
+        # 第二次是回收：把思维链作为 assistant 消息回灌
+        msgs = calls[1]["messages"]
+        assert any(m["role"] == "assistant" and "推导过程" in m["content"]
+                   for m in msgs), "回收调用必须回灌思维链"
+        # 且**没有**放大 max_tokens（那是下一级补救才做的事）
+        assert calls[1]["max_tokens"] <= 1500
+
+    def test_falls_back_to_curb_retry_when_salvage_fails(self, monkeypatch):
+        """回收是概率性的（实测得过 0/3 也得过 2/3），失败必须能兜住。
+
+        第二级补救已从"放大预算"改为"抑制推理"：同一道题放大到 8000
+        花 117.9s 仍输出 0 字，抑制推理只用 13.7s 就拿到了'无法确定'。
+        """
+        from src.configs.models_config import CURB_RETRY_HINT
+        from src.core import llm_client as mod
+        calls = self._patch(monkeypatch, [
+            self._resp("", "length", 1200, "思维链"),   # 原始：空
+            self._resp("", "length", 1500, "思维链"),   # 回收：也空
+            self._resp("无法确定"),                    # 抑制推理：成功
+        ])
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 1200},
+            base_url="http://x", api_key_env="",
+        )
+        assert out == "无法确定"
+        assert len(calls) == 3, "回收失败后必须继续走抑制推理重试"
+        assert calls[2]["max_tokens"] == 1200, (
+            f"抑制推理重试不该改预算，实际 {calls[2]['max_tokens']}")
+        assert CURB_RETRY_HINT.strip() in calls[2]["messages"][-1]["content"], \
+            "第三次调用必须带上抑制推理的指令"
+
+    def test_degrades_to_reasoning_instead_of_empty(self, monkeypatch):
+        """两级补救都失败时，返回思维链**优于**返回空字符串。
+
+        思维链里通常已含结论，只是没整理成正文。对下游来说
+        "一段含答案的粗糙文本"严格优于"空字符串"——后者一定被判错。
+        """
+        from src.core import llm_client as mod
+        self._patch(monkeypatch, [
+            self._resp("", "length", 1200, "反复推导后得出：第47天"),
+        ])
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 1200},
+            base_url="http://x", api_key_env="",
+        )
+        assert out.strip(), "绝不能返回空字符串"
+        assert "第47天" in out, "降级产物必须包含思维链里的结论"
+        assert "【注" in out, "必须标注这是降级产物，便于人工排查"
+
+    def test_salvage_failure_does_not_break_chain(self, monkeypatch):
+        """回收调用**抛异常**时不能影响后续放大重试。
+
+        回收是尽力而为的补救，它自身的故障不该让整条链失败。
+        """
+        from src.core import llm_client as mod
+        calls = []
+
+        class _Comp:
+            def create(s, **kw):
+                calls.append(kw)
+                if len(calls) == 1:
+                    return TestReasoningSalvage._resp(
+                        "", "length", 1200, "思维链内容")
+                if len(calls) == 2:
+                    raise RuntimeError("回收调用炸了")
+                return TestReasoningSalvage._resp("放大后成功")
+
+        class _Chat:
+            def __init__(s): s.completions = _Comp()
+
+        class _Client:
+            def __init__(s, **kw): s.chat = _Chat()
+
+        import sys, types
+        fake = types.ModuleType("openai")
+        fake.OpenAI = _Client
+        monkeypatch.setitem(sys.modules, "openai", fake)
+
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 1200},
+            base_url="http://x", api_key_env="",
+        )
+        assert out == "放大后成功", "回收异常必须被吞掉并继续放大重试"
+
+    def test_hint_forbids_rethinking(self):
+        """措辞是回收成败的**唯一**有效变量。
+
+        实测同一道题、同一份思维链、三种预算下的 A/B：
+            "不要重新推导"      → 0/3 成功
+            "禁止重新推导、禁止再思考，立即写出" → 2/3 成功
+        而加大预算完全无效（1500/3000/4000 全部撞满后返回空）。
+        """
+        from src.configs.models_config import REASONING_SALVAGE_HINT as h
+        assert "禁止" in h, "必须用指令性措辞而非建议性措辞"
+        assert "一句话" in h, "限定输出规模能附带压住思维链"
+
+
+class TestLoopLLMDeadline:
+    """loop 内每次 LLM 调用必须有**真正的墙钟上限**。
+
+    【为什么 SDK timeout 和 Budget 都不够】
+    * SDK 的 timeout 管单次 HTTP 往返，服务端长尾叠加重试会突破名义上限
+      —— 同一 prompt 实测 30.3s ~ 403.5s。
+    * `Budget.max_seconds` 只能在两次调用**之间**检查，无法中断正在
+      进行的调用。
+    实测后果：单题 727.4s / 515.0s，而日志显示 `hops=1, llm=2`
+    —— 时间全耗在这两次调用里，任何整题预算都被架空。
+    """
+
+    def test_hung_call_is_bounded(self, loop_mod, monkeypatch):
+        """卡住的调用必须在上限内抛错，而不是无限期阻塞主流程。"""
+        import time as _t
+
+        def _hang(stage, prompt, **kw):
+            _t.sleep(30)          # 远超下面设的 0.3s 上限
+            return "永远不该被用到"
+
+        monkeypatch.setattr(loop_mod, "llm_complete", _hang)
+        t0 = _t.time()
+        with pytest.raises(TimeoutError):
+            loop_mod._llm_with_deadline("search_agent", "p", timeout=0.3)
+        dt = _t.time() - t0
+        assert dt < 5, f"应在上限附近返回，实际阻塞了 {dt:.1f}s"
+
+    def test_normal_call_passes_through(self, loop_mod, monkeypatch):
+        """没超时的调用必须原样返回，不能因为加了封装而改变行为。"""
+        monkeypatch.setattr(loop_mod, "llm_complete",
+                            lambda stage, prompt, **kw: f"ok:{stage}")
+        assert loop_mod._llm_with_deadline("planner", "p") == "ok:planner"
+
+    def test_decide_survives_timeout(self, loop_mod, monkeypatch):
+        """决策调用超时不能让整个 loop 崩掉 —— 既有 except 应接住它。
+
+        契约：超时后 `_decide` 返回 None 并写下 stop_reason，
+        由调用方带着现有证据收尾，而不是把异常抛给用户。
+        """
+        import time as _t
+        from src.pipeline.knowledge import KnowledgeState
+
+        def _hang(stage, prompt, **kw):
+            _t.sleep(30)
+            return ""
+
+        monkeypatch.setattr(loop_mod, "llm_complete", _hang)
+        monkeypatch.setattr(loop_mod, "LOOP_LLM_TIMEOUT_SEC", 0.3)
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [], budget=unlimited())
+        stats = loop_mod.LoopStats()
+        import time as _t2
+        t0 = _t2.time()
+        act = loop._decide(KnowledgeState(question="Q"), stats)
+        dt = _t2.time() - t0
+        # 必须真的走超时路径。此前这里断言不严，测试靠"阻塞满 30s 后
+        # 返回 decide_empty"假通过 —— 因为 timeout 曾写成默认参数值，
+        # 在导入期就绑定了，改模块常量无效。
+        assert dt < 5, f"应因超时快速返回，实际阻塞 {dt:.1f}s（上限未生效）"
+        assert act is None
+        assert stats.stop_reason == "decide_failed", (
+            f"超时应记为 decide_failed（实际 {stats.stop_reason!r}）"
+            f"，否则无法与'模型返回空'区分开")
+
+
+class TestEvalTimeoutSeparation:
+    """评测的"单次调用上限"与"整题墙钟上限"必须是两个量。
+
+    此前 `Budget(max_seconds=LLM_TIMEOUT)` 把两者混为一谈，是量纲错误：
+    墙钟只能在两次调用**之间**检查，无法中断正在进行的调用，
+    所以单题真实耗时 ≈ 整题预算 + 最后一次调用耗时。
+    两者取同值时一次慢调用就能让单题冲到 2 倍以上 ——
+    实测最慢题 456.8s ≫ 当时的 240s 设定。
+    """
+
+    def test_two_distinct_budgets(self):
+        import evals.run_multihop_eval as m
+        assert m.LOOP_MAX_SECONDS > m.LLM_TIMEOUT, (
+            f"整题预算({m.LOOP_MAX_SECONDS}) 必须大于单次调用上限"
+            f"({m.LLM_TIMEOUT})，否则第一次调用就可能吃掉全部预算")
+
+    def test_single_call_ceiling_lowered(self):
+        """单次上限不该再为放大重试留 240s 的余量 —— 放大已被移除。"""
+        import evals.run_multihop_eval as m
+        assert m.LLM_TIMEOUT <= 180, (
+            f"LLM_TIMEOUT={m.LLM_TIMEOUT} 仍按放大重试的旧口径留余量；"
+            f"放大重试已移除，SDK 层上限是 90×2=180s")
+
+
+class TestVisitAction:
+    """动作空间扩到 visit：loop 必须能"深读已有页面"，而不只是换措辞再搜。
+
+    【为什么需要这个动作 —— 实测两条硬证据】
+    1. GAIA L1+L2 共 99 题，**题面自带 URL 的是 0 题**，所以候选页面
+       只能来自此前检索结果（不能让模型凭记忆写 URL）。
+    2. L4 已经会抓页面，但用 `max_chars=2500` 取正文**开头**；实测
+       真实页面 8k~195k 字，答案常在中后段（'Cantora' 在第 8,216 字）。
+       所以 visit 的增量不是"能抓页面"，而是**能读到正确位置**。
+    """
+
+    def test_visit_selects_by_index_not_raw_url(self, loop_mod, monkeypatch):
+        """用编号选页面，避免模型编造/拼错 URL。"""
+        from src.pipeline.knowledge import KnowledgeState
+
+        st = KnowledgeState(question="Q")
+        st.keep_passages([_P("正文A", url="https://a.example/page"),
+                          _P("正文B", url="https://b.example/page")])
+        monkeypatch.setattr(loop_mod, "llm_complete",
+                            lambda *a, **k: "<visit>2 | 找专辑年份</visit>")
+
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [], budget=unlimited())
+        act = loop._decide(st, loop_mod.LoopStats())
+        assert act is not None and act.kind == "visit"
+        assert act.payload == "https://b.example/page", "应选第 2 个候选"
+        assert "专辑年份" in act.focus, "focus 要传下去用于窗口定位"
+
+    def test_out_of_range_index_falls_through(self, loop_mod, monkeypatch):
+        """编号越界时不能直接停 loop —— 后面可能还有合法的 <search>。"""
+        from src.pipeline.knowledge import KnowledgeState
+
+        st = KnowledgeState(question="Q")
+        st.keep_passages([_P("正文A", url="https://a.example/page")])
+        monkeypatch.setattr(
+            loop_mod, "llm_complete",
+            lambda *a, **k: "<visit>9 | x</visit><search>备用查询</search>")
+
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [], budget=unlimited())
+        act = loop._decide(st, loop_mod.LoopStats())
+        assert act is not None and act.kind == "search"
+        assert act.payload == "备用查询"
+
+    def test_visited_page_is_not_revisited(self, loop_mod, monkeypatch):
+        """深读过的页面不该再深读 —— 与 already_searched 防的是同类打转。
+
+        深读比检索更贵（要抓全文），重复深读是纯浪费。
+        """
+        from src.pipeline.knowledge import KnowledgeState
+
+        st = KnowledgeState(question="Q")
+        st.keep_passages([_P("正文A", url="https://a.example/page")])
+        st.note_visit("https://a.example/page")
+        monkeypatch.setattr(loop_mod, "llm_complete",
+                            lambda *a, **k: "<visit>1 | x</visit>")
+
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [], budget=unlimited())
+        act = loop._decide(st, loop_mod.LoopStats())
+        # visit 不可用后没有 <search> 兜底 → 停止，但不能是 visit
+        assert act is None or act.kind != "visit"
+
+    def test_repeat_prefers_visit_over_switching_subquestion(
+            self, loop_mod, monkeypatch):
+        """撞上重复检索时，优先换**动作**（深读），而不是只换目标。
+
+        深读换的是信息源，比"再搜另一个子问题"更可能带来新事实。
+        """
+        from src.pipeline.knowledge import Hop, KnowledgeState
+
+        st = KnowledgeState(question="Q")
+        st.note_search("已搜过的角度 alpha beta")
+        st.trajectory.append(Hop(question="另一个子问题 gamma delta"))
+        st.keep_passages([_P("正文A", url="https://a.example/page")])
+        monkeypatch.setattr(
+            loop_mod, "llm_complete",
+            lambda *a, **k: "<search>已搜过的角度 alpha</search>")
+
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [], budget=unlimited())
+        stats = loop_mod.LoopStats()
+        act = loop._decide(st, stats)
+        assert act is not None and act.kind == "visit", (
+            f"重复时应优先深读候选页面，实际 {act!r}")
+        assert stats.stop_reason != "repeat"
+
+    def test_visit_failure_does_not_kill_loop(self, loop_mod, monkeypatch):
+        """抓取失败只让这一跳空转，不能终止 loop（与 L4 抓取同策略）。"""
+        from src.pipeline.knowledge import KnowledgeState
+        import src.tools.browser as browser
+
+        monkeypatch.setattr(browser, "fetch_page",
+                            lambda *a, **k: (_ for _ in ()).throw(
+                                RuntimeError("boom")))
+        st = KnowledgeState(question="Q")
+        st.keep_passages([_P("正文A", url="https://a.example/page")])
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [], budget=unlimited())
+        act = loop_mod.Action("visit", "https://a.example/page", focus="x")
+        # 不抛异常，返回空列表
+        assert loop._do_visit(act, st, loop_mod.LoopStats()) == []
+
+    def test_visit_marks_url_even_on_failure(self, loop_mod, monkeypatch):
+        """失败也要记进 visited —— 否则下一跳会重试同一个坏页面，
+        把预算耗在同一处。"""
+        from src.pipeline.knowledge import KnowledgeState
+        import src.tools.browser as browser
+
+        monkeypatch.setattr(browser, "fetch_page", lambda *a, **k: "")
+        st = KnowledgeState(question="Q")
+        loop = loop_mod.AgentLoop(lambda q, top_k=5: [], budget=unlimited())
+        loop._do_visit(loop_mod.Action("visit", "https://bad.example/p"),
+                       st, loop_mod.LoopStats())
+        assert st.already_visited("https://bad.example/p")
+
+
+class TestFocusWindows:
+    """长正文取"关键词最密集的几段"，而不是取开头。"""
+
+    def test_recovers_content_beyond_head_truncation(self):
+        """答案在正文中后段时，取头部会丢，多窗口能救回。
+
+        这是 visit 的核心价值。实测 Mercedes_Sosa 条目 17,747 字，
+        'Cantora' 在第 8,216 字 —— L4 的 2500 字头部截断拿不到。
+        """
+        from src.tools.browser import focus_windows
+        text = ("导语填充 " * 900) + "关键段落 Cantora 是她的第几张专辑 " + ("尾巴 " * 600)
+        assert "Cantora" not in text[:2500], "构造前提：答案在头部之外"
+        out = focus_windows(text, ["Cantora", "专辑"])
+        assert "Cantora" in out
+
+    def test_multiple_windows_beat_single_best(self):
+        """取多个互不重叠的窗口，避免被单一高密度区带偏。
+
+        实测取单个最佳窗口时 2 例错 1 例（密度最高处可能是目录/模板区），
+        取 3 个窗口时两例全部命中。
+        """
+        from src.tools.browser import focus_windows
+        decoy = "专辑 " * 400            # 高密度但没有答案的干扰区
+        answer = " 正确答案 Cantora 2009 "
+        text = ("填充 " * 300) + decoy + ("填充 " * 300) + answer + ("填充 " * 300)
+        out = focus_windows(text, ["Cantora", "专辑", "2009"])
+        assert "Cantora" in out, "多窗口应同时覆盖干扰区与答案区"
+
+    def test_no_keyword_hit_falls_back_to_head(self):
+        """关键词全不命中时退回开头 —— 此时没有比"开头"更好的猜测。"""
+        from src.tools.browser import focus_windows
+        text = "甲乙丙丁 " * 2000
+        out = focus_windows(text, ["完全不相关的词"])
+        assert out and text.startswith(out[:50])
+
+    def test_short_text_returned_intact(self):
+        """短文本不做窗口切分，避免无谓丢内容。"""
+        from src.tools.browser import focus_windows
+        text = "很短的一段正文"
+        assert focus_windows(text, ["正文"]) == text
+
+
+class TestIntentCoverageDedup:
+    """去重必须挡住"换措辞重搜"，而不只是挡住逐字重复。
+
+    【为什么加这道判据 —— 原有判据实测完全失效】
+    99 题评测里 58 对同题子查询，按 Jaccard 0.85 判定挡住 **0 对**。
+    同期 loop 有 60% 的题被 max_hops 掐停、第 3 跳只产出 2 个 grounded
+    事实 —— 跳数烧在了换措辞上。
+    """
+
+    def test_strict_subset_is_blocked(self):
+        """新 query 是旧 query 的严格子集 —— 纯信息损失，必须挡。
+
+        实测现场（Jaccard 只有 0.71/0.80，全部漏过）：
+            OpenReview ... author Yuri recommendation certificate
+            OpenReview ... author Yuri
+        """
+        from src.pipeline.knowledge import KnowledgeState
+        st = KnowledgeState(question="q")
+        st.note_search("OpenReview NeurIPS 2022 accepted papers author Yuri "
+                       "recommendation certificate")
+        assert st.already_searched(
+            "OpenReview NeurIPS 2022 accepted papers author Yuri")
+
+    def test_reworded_query_is_blocked(self):
+        from src.pipeline.knowledge import KnowledgeState
+        st = KnowledgeState(question="q")
+        st.note_search("ScienceDirect Life Science Reference Works "
+                       "count by subject 2022")
+        assert st.already_searched(
+            "ScienceDirect Reference Works Life Science 2022")
+
+    def test_different_subject_is_allowed(self):
+        """必须放行真正不同的检索对象 —— 这是降 Jaccard 阈值做不到的。
+
+        "Life Science" vs "Health Sciences" 的 Jaccard 恰好 0.70，
+        把阈值降到 0.7 会误杀它；覆盖度只有 0.71，能正确区分。
+        """
+        from src.pipeline.knowledge import KnowledgeState
+        st = KnowledgeState(question="q")
+        st.note_search("ScienceDirect Life Science Reference Works 数量")
+        assert not st.already_searched(
+            "ScienceDirect Health Sciences Reference Works 数量")
+
+    def test_new_intent_is_allowed(self):
+        """新 query 引入新实词时必须放行。
+
+        这条锁的是**方向性**：覆盖度的分母必须是 `cur` 自己的实词数。
+        若用 min(|prev|,|cur|) 做分母，这对会算出 1.00 而被误杀 ——
+        但 "equine veterinarian" 是真的新意图。
+        """
+        from src.pipeline.knowledge import KnowledgeState
+        st = KnowledgeState(question="q")
+        st.note_search("LibreTexts Introductory Chemistry CK-12 "
+                       "1.E Matter and Change Exercises")
+        assert not st.already_searched(
+            '"1.E Matter and Change Exercises" "equine veterinarian"')
+
+    def test_stopwords_do_not_mask_duplication(self):
+        """功能词不该稀释覆盖度。
+
+        "Cuba at the 1928 Summer Olympics" 相对
+        "1928 Summer Olympics athletes by country Cuba Panama 1 athlete"
+        是纯子集，但 at/the/by 这些词会拉低词面相似度。
+        """
+        from src.pipeline.knowledge import KnowledgeState
+        st = KnowledgeState(question="q")
+        st.note_search("1928 Summer Olympics athletes by country "
+                       "Cuba Panama 1 athlete")
+        assert st.already_searched("Cuba at the 1928 Summer Olympics")
+
+
+class TestRepeatRedirect:
+    """检测到重复时必须**换目标**，而不是停 loop。
+
+    【为什么这半边和判据一样重要】
+    加强判据会让"命中重复"变多。如果命中就停，加强判据反而让 loop
+    更早退出、收益倒退 —— 优化会变成劣化。
+    实测支撑：99 题里 max_hops 占 60%、trajectory_complete 只有 10/99，
+    说明 loop 停下来时**远没到信息够了**，只是想不出新角度。
+    """
+
+    def test_redirects_to_open_hop_instead_of_stopping(self, monkeypatch):
+        from src.pipeline import agent_loop as mod
+        from src.pipeline.agent_loop import AgentLoop, LoopStats
+        from src.pipeline.knowledge import Hop, KnowledgeState
+
+        st = KnowledgeState(question="主问题")
+        st.note_search("已经搜过的角度 alpha beta")
+        # 还有一个没被证据支撑的槽位 —— 它的子问题是现成的新角度
+        st.trajectory.append(Hop(question="完全不同的子问题 gamma delta"))
+
+        # 返回一个与已搜过内容近重复（严格子集）的 query
+        monkeypatch.setattr(
+            mod, "llm_complete",
+            lambda *a, **k: "<search>已经搜过的角度 alpha</search>")
+
+        loop = AgentLoop(lambda q: [])
+        stats = LoopStats()
+        nxt = loop._decide(st, stats)
+        assert nxt is not None and nxt.kind == "search", f"实际 {nxt!r}"
+        assert nxt.payload == "完全不同的子问题 gamma delta", (
+            f"应改去检索未解决的子问题，实际返回 {nxt!r}")
+        assert stats.stop_reason != "repeat", "不该因为重复就停 loop"
+
+    def test_stops_only_when_no_angle_left(self, monkeypatch):
+        """确实没有别的角度可试时，才该停。"""
+        from src.pipeline import agent_loop as mod
+        from src.pipeline.agent_loop import AgentLoop, LoopStats
+        from src.pipeline.knowledge import KnowledgeState
+
+        st = KnowledgeState(question="主问题")
+        st.note_search("唯一角度 alpha beta gamma")
+        monkeypatch.setattr(
+            mod, "llm_complete",
+            lambda *a, **k: "<search>唯一角度 alpha beta</search>")
+
+        loop = AgentLoop(lambda q: [])
+        stats = LoopStats()
+        assert loop._decide(st, stats) is None
+        assert stats.stop_reason == "repeat"
+
+
+# ============================================================
+#                    跳数与调用数双闸门
+# ============================================================
+class TestHopBudgetConsistency:
+    """跳数与调用数是**双闸门**，谁先触发谁生效，必须保持同步。
+
+    实测教训：把 MAX_HOPS 从 3 降到 2，却留着按 3 跳算的调用额度，
+    跳数闸门就形同虚设。而评测里原先写死 `max_llm_calls=12`，
+    导致改了生产配置评测仍跑老预算 —— 改动"看起来没效果"。
+    """
+
+    def test_llm_budget_matches_hops(self):
+        from src.configs import config
+        h = config.AGENT_LOOP_MAX_HOPS
+        # planner 1 + seed 蒸馏 1 + 每跳最多 3 次（决策/蒸馏/更新）
+        expected_max = 2 + h * 3
+        assert config.AGENT_LOOP_MAX_LLM_CALLS <= expected_max, (
+            f"调用额度 {config.AGENT_LOOP_MAX_LLM_CALLS} 超过 {h} 跳的"
+            f"理论用量 {expected_max} —— 跳数闸门会失效")
+
+    def test_eval_uses_production_config(self):
+        """评测必须读生产配置，不能另设一套参数。
+
+        评测的唯一价值是预测生产表现，任何"评测专属参数"都在削弱它。
+        """
+        import evals.run_multihop_eval as m
+        from src.configs import config
+        assert m.MAX_HOP == config.AGENT_LOOP_MAX_HOPS + 1, (
+            "评测的 MAX_HOP 应跟随生产配置（+1 因为它含主链路首跳）")
+
+    def test_hop4_zero_gain_justifies_max_hops_2(self):
+        """MAX_HOPS=2 的依据：两轮独立评测中第 4 跳均零贡献。
+
+        这条测试锁的是**决策依据**而非实现细节 —— 若有人把它调回 3，
+        应当先拿出新的逐跳收益数据。
+        """
+        from src.configs import config
+        assert config.AGENT_LOOP_MAX_HOPS == 2, (
+            "两轮 40 题评测显示第 4 跳（=MAX_HOPS 3 跑满）既没有首次拿到 "
+            "gold，也没有产出新的 grounded 事实。若要调大，请附新数据。")
+
+
+# ============================================================
+#                    证据预算的公平分配
+# ============================================================
+class TestEvidenceBudget:
+    """证据块的预算分配 —— 缺陷"倒序淘汰"的修复。
+
+    多跳与正文抽取会同时推高"段数"和"单段长度"，原先的先到先得
+    会**按顺序**丢弃后面的段落，而多跳里恰恰后面几跳才是解题关键。
+    """
+
+    @staticmethod
+    def _mk(n: int, chars: int):
+        return [_P("正" * chars, title=f"T{i}", url=f"http://e{i}.com")
+                for i in range(n)]
+
+    def test_long_passages_are_not_dropped_wholesale(self):
+        """12 段 × 2500 字（正文抽取实况）不该只放进 5 段。
+
+        实测数据：先到先得只能进 5 段；按段配额能进 11 段。
+        "每段少一点"远优于"少几段" —— 证据价值高度集中在开头
+        （标题/首段/infobox 通常就含答案），裁短的边际损失很小，
+        整段丢弃则是把某一跳的信息全部丢掉、多跳链条直接断掉。
+        """
+        from src.pipeline.evidence import build_evidence_block
+        _, srcs = build_evidence_block(self._mk(12, 2500))
+        assert len(srcs) >= 10, f"只放进 {len(srcs)} 段，倒序淘汰未修复"
+
+    def test_total_budget_still_respected(self):
+        """公平分配不能以突破总预算为代价。"""
+        from src.pipeline.evidence import build_evidence_block
+        for n, c in ((12, 2500), (6, 4000), (30, 1000), (3, 200)):
+            block, _ = build_evidence_block(self._mk(n, c))
+            assert len(block) <= 8000 * 1.05, f"n={n} c={c} → {len(block)} 字"
+
+    def test_doc_budget_has_a_floor(self):
+        """段数极多时不能均分到每段只剩碎片。
+
+        触到 MIN_DOC_BUDGET 下限后应退回"少放几段但每段可用"。
+        """
+        from src.pipeline.evidence import MIN_DOC_BUDGET, build_evidence_block
+        block, srcs = build_evidence_block(self._mk(100, 1000))
+        assert srcs, "不该一段都放不进"
+        # 每段的正文至少要有下限那么长（够放 2~3 句完整事实）
+        per_doc = len(block) / max(len(srcs), 1)
+        assert per_doc >= MIN_DOC_BUDGET * 0.8, f"每段仅 {per_doc:.0f} 字，已碎片化"
+
+    def test_single_passage_uses_full_doc_len(self):
+        """只有一段时不该被均分逻辑误伤（配额应等于 max_doc_len）。"""
+        from src.pipeline.evidence import build_evidence_block
+        block, srcs = build_evidence_block(self._mk(1, 5000), max_doc_len=1500)
+        assert len(srcs) == 1
+        assert 1400 < len(block) < 1900       # ~1500 正文 + 标签开销
+
+    def test_short_passages_are_not_padded_or_cut(self):
+        """本来就短的段落不受影响 —— 配额是上限而非目标值。"""
+        from src.pipeline.evidence import build_evidence_block
+        block, srcs = build_evidence_block(self._mk(5, 100))
+        assert len(srcs) == 5
+        assert len(block) < 1500
+
+
+# ============================================================
+#                        Verifier
+# ============================================================
+class TestVerifier:
+    def test_short_answer_is_skipped(self):
+        """短答案（拒答/工具直返）不值得校验。"""
+        from src.pipeline.verifier import verify
+        r = verify("Q", "不知道", [_P("x")])
+        assert r.skipped and r.ok
+        assert not r.has_problem
+
+    def test_no_passages_is_skipped(self):
+        from src.pipeline.verifier import verify
+        r = verify("Q", "一段足够长的答案" * 10, [])
+        assert r.skipped
+        assert r.reason == "无证据"
+
+    def test_llm_failure_fails_open(self, monkeypatch):
+        """校验器挂掉 → 判通过（fail-open）。
+
+        它是质量增强而非安全边界：让它挂掉就拒答，
+        等于把可用系统变成不可用系统。
+        """
+        from src.pipeline import verifier
+
+        def boom(*_a, **_k):
+            raise RuntimeError("down")
+
+        monkeypatch.setattr(verifier, "llm_complete", boom)
+        r = verifier.verify("Q", "足够长的答案内容" * 10, [_P("证据原文")])
+        assert r.ok and r.skipped
+
+    def test_detects_problem(self, monkeypatch):
+        from src.pipeline import verifier
+        monkeypatch.setattr(verifier, "llm_complete", lambda *_a, **_k: (
+            '{"ok": false, "issues": ["答案称法国为18岁，但资料只讲欧洲通例"],'
+            ' "conflict": ""}'
+        ))
+        r = verifier.verify("法国最低饮酒年龄", "法国是18岁。" * 10,
+                            [_P("欧洲多数国家为18岁")])
+        assert r.has_problem
+        caveat = verifier.build_caveat(r)
+        assert "核查提示" in caveat
+
+    def test_ok_false_without_issues_is_treated_as_pass(self, monkeypatch):
+        """说有问题却说不出问题 → 按通过处理，别制造空提示。"""
+        from src.pipeline import verifier
+        monkeypatch.setattr(verifier, "llm_complete",
+                            lambda *_a, **_k: '{"ok": false}')
+        r = verifier.verify("Q", "足够长的答案" * 10, [_P("证据")])
+        assert r.ok
+
+    def test_budget_exhaustion_skips(self):
+        from src.pipeline.verifier import verify
+        b = Budget(max_llm_calls=1, max_seconds=0)
+        b.reserve("x")
+        r = verify("Q", "足够长的答案内容" * 10, [_P("证据")], budget=b)
+        assert r.skipped and r.reason == "预算不足"
+
+    def test_caveat_empty_when_ok(self):
+        from src.pipeline.verifier import VerifyResult, build_caveat
+        assert build_caveat(VerifyResult(ok=True)) == ""
+        # skipped 的也不该出提示（"没查"不等于"有问题"）
+        assert build_caveat(VerifyResult(ok=False, skipped=True,
+                                        issues=["x"])) == ""

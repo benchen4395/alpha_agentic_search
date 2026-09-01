@@ -58,6 +58,22 @@ L5_TOP_K: int = int(os.getenv("RAG_L5_TOP_K", "3"))
 # Fusion 融合后返回的最终段落数
 FUSION_TOP_K: int = int(os.getenv("RAG_FUSION_TOP_K", "6"))
 
+# ============== 动态层调度 ==============
+#
+# 原实现对所有非时效 query 一律扇出 [L2, L3, L5]（固定扇出）。
+# 代价不在墙钟（三层并行取 max），而在于**噪声挤占证据预算**：
+# 各层召回都要挤进 FUSION_TOP_K=6 的位置，帮不上忙的层塞进来 5 条
+# 无关结果，就会挤掉正确答案。
+#
+# 开启后按 query 形态做**保守减法**（见 rag/router._prune_layers）：
+# 只在有明确词面信号时裁剪，且保证结果非空 ——
+# 所以最坏情况不劣于固定扇出。
+#
+# 关掉：export RAG_DYNAMIC_ROUTE=false
+ENABLE_DYNAMIC_ROUTE: bool = os.getenv(
+    "RAG_DYNAMIC_ROUTE", "true"
+).lower() not in ("false", "0", "no", "off")
+
 # RRF 常数
 RRF_K: int = 60
 
@@ -312,6 +328,69 @@ L4_TIMEOUT_SEC: float = float(os.getenv("RAG_L4_TIMEOUT", "8.0"))
 # （实测那次只差 0.7s），又不会让用户明显感知到额外等待。
 LAYER_GRACE_SEC: float = float(os.getenv("RAG_LAYER_GRACE", "1.0"))
 L4_GRACE_SEC: float = float(os.getenv("RAG_L4_GRACE", "1.5"))
+
+# ============== L4 正文抽取（Browser） ==============
+#
+# ⚡ 为什么需要：**snippet 是能力天花板**
+#
+# 只拿搜索引擎的 title/url/snippet，整个系统的上限就由摘要质量封顶。
+# BrowseComp-ZH 那类题（"某产区中的某地区…20-40 公里内有一家足球俱乐部"）
+# 的答案根本不会出现在 snippet 里，必须打开页面读正文。
+# 本仓库评测里 BCZ 准确率 12.5% 且**加了 loop 也纹丝不动**，正是因为
+# 每跳拿到的都还是 snippet —— 跳再多次也变不出正文里才有的信息。
+#
+# 【为什么默认开启】正文抽取与多跳是**正交**的能力，且收益直接：
+# 实测 snippet 中位数约 1339 字且含大量模板噪声，正文动辄数千字有效内容。
+#
+# 【延迟代价与控制】抓取是纯网络 IO，并发后耗时是 max 而非 sum。
+# 只抓前 L4_FETCH_TOP_N 条（排名靠后的相关性本来就低），
+# 且整批有 L4_FETCH_BATCH_TIMEOUT 的墙钟上限兜底。
+#
+# 关掉：export RAG_L4_FETCH_PAGE=false
+L4_FETCH_PAGE: bool = os.getenv("RAG_L4_FETCH_PAGE", "true").lower() not in (
+    "false", "0", "no", "off",
+)
+
+# 抓前几条。【取值依据】L4_TOP_K=5，但第 4、5 条的校准置信度已降到
+# 0.39 左右（见 layers.py 的位次→概率映射），抓它们的性价比很低。
+# 取 3：覆盖高价值结果，同时把并发压力和延迟控制住。
+L4_FETCH_TOP_N: int = int(os.getenv("RAG_L4_FETCH_TOP_N", "3"))
+
+# 单页正文字符上限。比 tools/browser.MAX_PAGE_CHARS 更保守：
+# 这里的产物要和其它层一起挤 FUSION_TOP_K 的证据预算。
+L4_FETCH_MAX_CHARS: int = int(os.getenv("RAG_L4_FETCH_MAX_CHARS", "2500"))
+
+# 整批抓取的墙钟上限。
+#
+# ⚠️ 这个上界的正确参照是 **L4_TIMEOUT_SEC 减去检索本身的耗时**，
+# 而不是「8s + 1.5s 宽限」。原注释按后者算，于是取了 6.0 —— 但抓取是
+# 在 `L4WebLayer.search()` **内部**、检索之后串行发生的：
+#
+#     L4 这一层的总耗时 = web_search 耗时 + fetch_many 耗时
+#
+# 实测（5 个 query，冷缓存）：
+#     检索1.75s + 抓取3.58s =  5.33s  ✅
+#     检索2.25s + 抓取1.33s =  3.58s  ✅
+#     检索1.85s + 抓取6.65s =  8.50s  ❌ 超 8s
+#     检索3.16s + 抓取8.19s = 11.34s  ❌ 超 8s
+#     检索2.55s + 抓取2.14s =  4.69s  ✅
+#   → 检索 max 3.16s，抓取名义上限 6.0s 却实测到 8.19s
+#
+# 抓取会超名义上限本身是 `fetch_many` 的 bug（`with ThreadPoolExecutor`
+# 的 `shutdown(wait=True)` 把 batch_timeout 架空了，已修，见
+# browser.fetch_many 的 docstring）。但即使修好、抓取严格守住 6.0s，
+# 3.16 + 6.0 = 9.16s 仍然超 8s —— 所以**取值本身也是错的**，
+# 两个问题要分别修。
+#
+# 后果不是"多等一会"，而是整跳的联网证据全部作废：L4 超预算 →
+# 上层走"放弃联网，仅用离线证据作答"，钱付了货没拿到。
+# 实测 99 题评测早期 17 次联网中有 4 次（24%）这样被丢掉，救回 0 次。
+#
+# 【取值依据】留出检索的实测最坏值 3.2s，8.0 - 3.2 ≈ 4.8，取 4.0
+# 再留一点余量给层内的清洗/校准（微秒级，但不为零）。
+# 代价是极慢的站点抓不完 —— 可以接受：抓取是**增强**，抓不到就退回
+# snippet，而超预算的代价是**整层归零**，两者严重程度差一个数量级。
+L4_FETCH_TIMEOUT: float = float(os.getenv("RAG_L4_FETCH_TIMEOUT", "4.0"))
 
 # ============== L4 兜底 / abstention 阈值（改造） ==============
 #
