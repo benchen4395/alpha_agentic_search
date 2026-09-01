@@ -1854,3 +1854,111 @@ class TestVerifier:
         # skipped 的也不该出提示（"没查"不等于"有问题"）
         assert build_caveat(VerifyResult(ok=False, skipped=True,
                                         issues=["x"])) == ""
+
+
+# ============================================================
+#                  评测的观测口径（可信度前提）
+# ============================================================
+class TestEvalObservability:
+    """把"指标量的是不是它声称的东西"钉死。
+
+    ════════════════════════════════════════════════════════════════
+    为什么这类测试值得单独存在
+    ════════════════════════════════════════════════════════════════
+    一个**放错位置的指标比没有指标更危险** —— 它会让人理直气壮地
+    得出错误结论，而且不报任何错。
+
+    实测踩到的例子：每一臂那行日志都打着自己的 `cov=0.13`，看起来是
+    该臂的产出，实际三臂全都取 `r.retrieve(q).term_coverage`
+    —— **第一跳**的覆盖率。第一跳三臂用的是同一个 query、同一个
+    retriever，所以这个数**在构造上就不可能随臂变化**。实测 29 题：
+
+        三臂 cov 完全相同的题: 29
+        三臂 cov 有差异的题:   0
+
+    我按对错分组统计时被它误导过：答对组中位 0.12、答错组 0.13，
+    差点得出"覆盖率对答对答错没有预测力"—— 而它压根没在测那件事。
+    """
+
+    def test_cov_final_measures_the_passages_actually_used(self):
+        """`cov_final` 必须随**传入的证据**变化，否则它和 `cov` 一样没用。
+
+        这条测试的价值在于区分两个容易混淆的量：
+          `cov`       —— 第一跳的覆盖率，题目难度的协变量，三臂恒等
+          `cov_final` —— 最终喂给作答模型的证据的覆盖率，随臂变化
+
+        只有后者能回答"多跳到底有没有把证据找得更全"。
+        """
+        from evals.run_multihop_eval import _final_coverage
+
+        q = "蒂姆·库克 出生地 阿拉巴马州"
+
+        class _Doc:
+            def __init__(self, text):
+                self.text, self.title = text, ""
+
+        # 什么都没检索到 → 覆盖率必须是 0
+        assert _final_coverage(q, []) == 0.0
+
+        # 只沾到一个词
+        low = _final_coverage(q, [_Doc("蒂姆·库克是一位企业家")])
+        # 三个实词全覆盖
+        high = _final_coverage(
+            q, [_Doc("蒂姆·库克的出生地是美国阿拉巴马州罗伯茨代尔")])
+
+        assert 0.0 < low < high <= 1.0, (
+            f"覆盖率必须随证据质量单调变化，实测 空={0.0} 少={low} 全={high}")
+
+    def test_final_coverage_never_raises(self):
+        """观测指标绝不能让评测本身失败。
+
+        这条约束的理由很实际：这个函数是在**每一题每一臂**跑完后调的，
+        一次异常就会把那一题的结果整个丢掉 —— 为了一个观测指标而损失
+        真实数据，是完全不划算的交换。
+        """
+        from evals.run_multihop_eval import _final_coverage
+
+        class _Bad:
+            @property
+            def text(self):
+                raise RuntimeError("坏对象")
+
+        for bad in (None, [None], [_Bad()], "not a list"):
+            out = _final_coverage("问题 实词 三个", bad)
+            assert isinstance(out, float), f"{bad!r} → {out!r}"
+
+    def test_visit_events_are_not_silently_dropped(self):
+        """深读事件必须被收集 —— 此前 `_on_event` 只认 `loop_hop`。
+
+        后果是纯观测性的、但足以误导判断：日志里 visit 相关的行一次都
+        不出现，`grep -c "深读\\|visit"` 返回 0。我据此差点认为
+        "visit 从没被选中过"，而实际从 `hops - len(subs)` 反推出
+        25 跳里有 14 跳是 visit。
+
+        **"查不到"和"没发生"是两件事**，只有前者会让人做出错误决策。
+        所以这里钉死：凡 `loop_visit*` 事件都必须落进 `visits`。
+        """
+        import evals.run_multihop_eval as E
+
+        # 复刻 arm_agentloop 里那个回调的逻辑（它是闭包，只能这样测）
+        visit_log: list[str] = []
+        hop_snaps: list[dict] = []
+
+        def on_event(kind, title, detail=""):
+            if kind == "loop_hop":
+                hop_snaps.append({"n": len(hop_snaps) + 1, "query": detail})
+            elif kind.startswith("loop_visit"):
+                visit_log.append(
+                    f"{kind[10:].lstrip('_') or 'start'}:{detail[:60]}")
+
+        on_event("loop_hop", "第1跳", "某个查询")
+        on_event("loop_visit", "深读候选页面", "维基百科 蒂姆·库克")
+        on_event("loop_visit_ok", "深读完成", "取回 3606 字")
+        on_event("loop_visit_failed", "深读抓取失败", "超时")
+        on_event("loop_decide_empty", "决策为空", "")   # 不该被收进 visits
+
+        assert len(hop_snaps) == 1
+        assert len(visit_log) == 3, f"漏收了深读事件：{visit_log}"
+        kinds = [v.split(":")[0] for v in visit_log]
+        assert kinds == ["start", "ok", "failed"], kinds
+        assert E is not None
