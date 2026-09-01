@@ -46,6 +46,11 @@ _UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
 
+# Tavily 的 query 长度硬上限（服务端校验，超出直接 400）。
+# 实测边界：1000 字 → 200 OK；2062 字 → 400，报文明确写着
+# "Max query length is 1500 characters."。取 1500 即服务端上限本身。
+TAVILY_MAX_QUERY_CHARS = 1500
+
 
 # ---------------- 工具 ----------------
 def _log(msg: str) -> None:
@@ -132,7 +137,36 @@ def _tavily(query: str, top_k: int, use_proxy: bool) -> list[dict]:
         "https://api.tavily.com/search",
         json={
             "api_key": config.TAVILY_API_KEY,
-            "query": query, "max_results": top_k, "search_depth": "basic",
+            # ⚠️ 必须截断：Tavily 硬性拒绝超过 1500 字的 query。
+            #
+            # 【实测复现】GAIA-008（2062 字的长谜题）稳定触发：
+            #     400 {"detail":{"error":"Query is too long.
+            #                            Max query length is 1500 characters."}}
+            #   截到 300 字 → 200 OK。折叠空白无效（不是格式问题，纯长度）。
+            #
+            # 【为什么这个失败比它看起来更贵】
+            # 400 不会就地返回空、也不会重试 —— 它让整条 provider 链
+            # **降级到 DDG**，而 DDG 是链路里最慢最不稳的一环
+            # （正是把 Tavily 放在它前面的原因，见 web_search 的说明）。
+            # 同一份日志里紧接着就是：
+            #     [searcher] 尝试 DDG...
+            #     [retriever] ⏱️ L4 web 兜底超预算 8.0s+1.5s 宽限，放弃联网
+            #     [searcher] DDG 命中 4 条      ← 结果回来了，但已经没人要了
+            # DDG 确实搜到了 4 条，可它返回时 L4 早已判超时把证据丢了。
+            # 也就是说：**一个参数校验错误，最终表现为"这一跳没有联网证据"**，
+            # 而日志里两条告警看起来毫无关联。
+            #
+            # 【为什么截断而不是跳过 Tavily】
+            # 前 1500 字通常已包含问题主干（长题干的尾部多是补充说明），
+            # 截断后仍是一次有效检索；跳过则直接放弃最快的 provider。
+            # 检索引擎本身也只会用 query 的前若干词做匹配。
+            #
+            # 【为什么不在 web_search 入口统一截】
+            # 1500 是 **Tavily 独有**的限制，DDG/Serper/Bing 各不相同。
+            # 在入口截会让其它 provider 也损失信息，属于把一家的约束
+            # 强加给所有人。
+            "query": query[:TAVILY_MAX_QUERY_CHARS],
+            "max_results": top_k, "search_depth": "basic",
         },
         use_proxy=use_proxy,
     )

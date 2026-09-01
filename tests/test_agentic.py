@@ -1962,3 +1962,62 @@ class TestEvalObservability:
         kinds = [v.split(":")[0] for v in visit_log]
         assert kinds == ["start", "ok", "failed"], kinds
         assert E is not None
+
+
+# ============================================================
+#                  检索 provider 的参数约束
+# ============================================================
+class TestSearcherProviderLimits:
+    def test_tavily_query_is_truncated_to_service_limit(self, monkeypatch):
+        """超长 query 必须截断 —— Tavily 服务端硬拒 >1500 字。
+
+        【实测复现】GAIA-008（2062 字长谜题）稳定触发：
+            400 {"detail":{"error":"Query is too long.
+                                   Max query length is 1500 characters."}}
+        截到 300 字即 200 OK；折叠空白无效（纯长度问题，不是格式）。
+
+        【为什么这个失败比看起来更贵 —— 也是这条测试真正在防的东西】
+        400 既不重试也不就地返回，而是让整条 provider 链**降级到 DDG**
+        —— 链路里最慢最不稳的一环（把 Tavily 放它前面正是为了压尾延迟）。
+        实测日志里紧接着就是：
+            [searcher] 尝试 DDG...
+            [retriever] ⏱️ L4 web 兜底超预算，放弃联网
+            [searcher] DDG 命中 4 条     ← 搜到了，但已经没人要了
+        一个参数校验错误，最终表现为"这一跳没有联网证据"，
+        而两条告警在日志里看起来毫无关联 —— 这类跨层放大最难排查。
+        """
+        from src.search import searcher
+
+        seen = {}
+
+        def fake_post(url, *, json=None, headers=None, use_proxy=False,
+                      timeout=8):
+            seen["q"] = json["query"]
+            return {"results": [{"title": "t", "url": "u", "content": "c"}]}
+
+        monkeypatch.setattr(searcher, "_http_post", fake_post)
+        monkeypatch.setattr(searcher.config, "TAVILY_API_KEY", "fake-key")
+
+        out = searcher._tavily("字" * 5000, 3, False)
+        assert len(seen["q"]) <= searcher.TAVILY_MAX_QUERY_CHARS, (
+            f"发出去的 query 有 {len(seen['q'])} 字，超过 Tavily 的 "
+            f"{searcher.TAVILY_MAX_QUERY_CHARS} 上限 → 会被 400 拒绝，"
+            f"进而降级到慢速 DDG 并很可能超 L4 预算")
+        assert out, "截断后必须仍返回结果，而不是放弃这个 provider"
+
+    def test_tavily_short_query_is_not_altered(self, monkeypatch):
+        """正常长度的 query 不得被改动 —— 截断只能是超限时的补救。"""
+        from src.search import searcher
+
+        seen = {}
+
+        def fake_post(url, *, json=None, headers=None, use_proxy=False,
+                      timeout=8):
+            seen["q"] = json["query"]
+            return {"results": []}
+
+        monkeypatch.setattr(searcher, "_http_post", fake_post)
+        monkeypatch.setattr(searcher.config, "TAVILY_API_KEY", "fake-key")
+
+        searcher._tavily("蒂姆·库克 出生地", 3, False)
+        assert seen["q"] == "蒂姆·库克 出生地"
