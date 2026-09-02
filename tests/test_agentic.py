@@ -2083,3 +2083,127 @@ class TestFocusWindowRarity:
 
         assert focus_windows("短正文", ["随便"]) == "短正文"
         assert focus_windows("", ["x"]) == ""
+
+
+# ============================================================
+#        L4 正文裁剪：读"相关的 2500 字"而非"开头 2500 字"
+# ============================================================
+class TestL4RelevantTruncation:
+    """把"抓下来的正文该保留哪一段"钉死。
+
+    ════════════════════════════════════════════════════════════════
+    为什么这是本轮性价比最高的一处改动
+    ════════════════════════════════════════════════════════════════
+    L4 是绝大多数证据的来源（实测 208 次触发 / 65 题）。它原先用
+    `max_chars=2500` 取正文**开头**，而真实页面是 17k~195k 字，
+    开头往往只有导语和目录：
+
+        GAIA-117「1928 奥运会哪国参赛选手最少」答案 Cuba
+        全文 17,465 字，'| Cuba | 1 |' 在第 11,426 字
+        → 头部 2500 字**必然**拿不到
+
+    关键在于 **多抓字数几乎不花钱**：HTTP 响应无论如何都已整页下载，
+    `max_chars` 只是下载**之后**的字符串截断。所以"截开头"是在白白
+    丢弃已经付费拿到的内容 —— 不多一次网络往返，就能把"读开头"
+    换成"读相关段落"。实测 5 个 query 均值 5.10s、超预算 0/5，
+    最长段仍是 2505 字（预算未被突破）。
+    """
+
+    def test_query_keywords_drops_stopwords(self):
+        """停用词必须剔除，否则它们会主导窗口打分。
+
+        `the` / `of` 这类词在任何一段正文里都密集出现，等于给所有窗口
+        加了一个几乎相同的大常数，把真正有区分度的实词淹掉。
+        """
+        from src.rag.layers import _query_keywords
+
+        kws = _query_keywords(
+            "What country had the least number of athletes at the 1928 "
+            "Summer Olympics in Cuba")
+        low = [k.lower() for k in kws]
+        for stop in ("the", "what", "had", "number", "many", "at"):
+            assert stop not in low, f"停用词 {stop!r} 没被剔除：{kws}"
+        assert "cuba" in low and "1928" in low, kws
+
+    def test_query_keywords_handles_chinese_and_empty(self):
+        from src.rag.layers import _query_keywords
+
+        assert _query_keywords("") == []
+        assert _query_keywords("的 了 是") == []
+        kws = _query_keywords("蒂姆·库克 出生地 阿拉巴马州")
+        assert any("库克" in k for k in kws), kws
+
+    def test_l4_keeps_relevant_section_not_the_head(self, monkeypatch):
+        """答案在正文深处时，L4 必须把它留下来。
+
+        这条测试直接复刻 GAIA-117 的结构：答案孤零零在正文中后段，
+        而开头堆满与 query 无关的导语。
+        """
+        from src.rag import layers as L
+
+        answer_line = "| Cuba | 1 | Panama | 1 |"
+        page = ("导语与目录 navigation menu contents. " * 200
+                + "filler paragraph. " * 400
+                + answer_line
+                + " tail content. " * 400)
+        assert page.find("Cuba") > 3000, "样本必须让答案落在头部预算之外"
+
+        monkeypatch.setattr(L, "web_search", lambda q, top_k=5: [
+            {"title": "1928 Summer Olympics", "url": "https://e.org/a",
+             "snippet": "short snippet"},
+        ])
+        monkeypatch.setattr(L.rag_config, "L4_FETCH_PAGE", True)
+        import src.tools.browser as B
+        monkeypatch.setattr(B, "fetch_many",
+                            lambda urls, **kw: {"https://e.org/a": page})
+
+        ps = L.L4WebLayer().search(
+            "Cuba athletes 1928 Summer Olympics", top_k=5)
+        assert ps, "必须返回结果"
+        joined = " ".join(p.text for p in ps)
+        assert "Cuba" in joined, "答案所在段落被截掉了（退回了'取开头'的老行为）"
+        # 预算不能被突破 —— 否则等于用挤占 evidence 预算换命中率
+        for p in ps:
+            assert len(p.text) <= L.rag_config.L4_FETCH_MAX_CHARS + 200, (
+                f"单段 {len(p.text)} 字超出 L4 预算")
+
+    def test_l4_short_page_untouched(self, monkeypatch):
+        """短于预算的正文不做窗口裁剪 —— 裁剪只在超预算时才有意义。"""
+        from src.rag import layers as L
+
+        short = "这是一段很短的正文，包含 Cuba 与 athletes。"
+        monkeypatch.setattr(L, "web_search", lambda q, top_k=5: [
+            {"title": "t", "url": "https://e.org/b", "snippet": "s"},
+        ])
+        monkeypatch.setattr(L.rag_config, "L4_FETCH_PAGE", True)
+        import src.tools.browser as B
+        monkeypatch.setattr(B, "fetch_many",
+                            lambda urls, **kw: {"https://e.org/b": short})
+
+        ps = L.L4WebLayer().search("Cuba athletes", top_k=5)
+        assert ps[0].text == short
+
+    def test_l4_fetch_failure_falls_back_to_snippet(self, monkeypatch):
+        """抓取抛异常时必须退回 snippet，绝不能让整层失败。"""
+        from src.rag import layers as L
+
+        monkeypatch.setattr(L, "web_search", lambda q, top_k=5: [
+            {"title": "t", "url": "https://e.org/c", "snippet": "原始摘要"},
+        ])
+        monkeypatch.setattr(L.rag_config, "L4_FETCH_PAGE", True)
+        import src.tools.browser as B
+
+        def boom(urls, **kw):
+            raise RuntimeError("抓取炸了")
+
+        monkeypatch.setattr(B, "fetch_many", boom)
+        ps = L.L4WebLayer().search("任意 query 实词", top_k=5)
+        assert ps and "原始摘要" in ps[0].text
+
+    def test_full_chars_is_larger_than_budget(self):
+        """不变式：先抓的字数必须显著大于最终预算，否则裁剪无从选择。"""
+        from src.rag import config as C
+
+        assert C.L4_FETCH_FULL_CHARS > C.L4_FETCH_MAX_CHARS * 4, (
+            f"先抓 {C.L4_FETCH_FULL_CHARS} 字、预算 {C.L4_FETCH_MAX_CHARS} 字："
+            "抓取量太接近预算时，'按相关度裁剪'就退化成了'取开头'")

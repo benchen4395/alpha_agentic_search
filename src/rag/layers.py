@@ -49,6 +49,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from typing import Optional
@@ -393,11 +394,112 @@ class L3HistoryLayer:
 
 
 # ---------- L4: Web 实时搜索兜底 ----------
+_STOPWORDS = frozenset("""
+the a an of in on at to for and or is are was were be been being
+what which who whom whose when where why how many much number
+i you he she it we they this that these those as by with from
+about into over after before between during than then there
+do does did done have has had will would can could should may might
+""".split())
+
+
+def _query_keywords(query: str, limit: int = 8) -> list[str]:
+    """从 query 里取用于窗口打分的实词。
+
+    只做**廉价**的处理：切词 + 去停用词 + 去重。刻意不引入分词器或
+    模型 —— 这个函数在每次 L4 检索里都会跑，任何重依赖都会变成延迟。
+
+    停用词必须去掉，否则它们会主导窗口打分：`the` / `of` 这类词在任何
+    一段正文里都密集出现，等于给所有窗口加了一个几乎相同的大常数，
+    把真正有区分度的实词淹掉。`focus_windows` 内部虽然按稀有度加权
+    （高频词权重低），但从源头剔除停用词更省一次全文扫描。
+
+    ⚠️ 中英文的最小长度必须分开定。英文 `len<3` 是为了滤掉 `is`/`of`
+    这类虚词；但同一条规则套到中文上会误杀大量实词 —— 中文两个字
+    就足以构成专有名词。实测这条规则漏掉了关键实体：
+
+        '蒂姆·库克 出生地'  → ['出生地']        ← '蒂姆'、'库克' 全丢了
+        '巴黎奥运会 中国'   → ['巴黎奥运会']    ← '中国' 丢了
+
+    丢的恰恰是最有定位能力的稀有词（人名、国名），正是窗口打分最需要的。
+    所以中文放宽到 2 字，英文仍保持 3 字。
+    """
+    toks = re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]+", query or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in toks:
+        low = t.lower()
+        # 中文 2 字即可成词；英文/数字要求 3 字以上（滤 is/of/at 这类）
+        min_len = 2 if re.match(r"[\u4e00-\u9fff]", t) else 3
+        if len(low) < min_len or low in _STOPWORDS or low in seen:
+            continue
+        seen.add(low)
+        out.append(t)
+        if len(out) >= limit:
+            break
+    return out
+
+
 class L4WebLayer:
     name: LayerName = "L4_web"
 
     def search(self, query: str, top_k: int = 5) -> list[Passage]:
         results = web_search(query, top_k=top_k)
+
+        # ══════════════════════════════════════════════════════════════
+        # 正文抽取：突破 snippet 的能力天花板
+        # ══════════════════════════════════════════════════════════════
+        # 只有 snippet 时，系统上限由搜索引擎的摘要质量封顶 ——
+        # 需要"点进去才能看到"的事实永远拿不到（见 rag/config.py
+        # L4_FETCH_PAGE 的说明）。这里并发抓前 N 条的正文，
+        # 抓到就用正文替换 snippet，抓不到就沿用原 snippet。
+        #
+        # 为什么放在 L4 层而不是 searcher 里：与 snippet 清洗同理 ——
+        # searcher 的结果会进 diskcache（TTL 10 天），在那里抓取等于
+        # 把正文也缓存住，页面更新后拿到的仍是旧正文，且抽取规则一改
+        # 老缓存不会重抽。放在这里则每次现抓，缓存里始终是原始搜索结果。
+        pages: dict[str, str] = {}
+        if rag_config.L4_FETCH_PAGE and results:
+            try:
+                from src.tools.browser import fetch_many, focus_windows
+                pages = fetch_many(
+                    [r.get("url", "") for r in results[:rag_config.L4_FETCH_TOP_N]],
+                    max_pages=rag_config.L4_FETCH_TOP_N,
+                    # ⚠️ 这里**故意**抓远超预算的字数，再按 query 相关度裁剪。
+                    #
+                    # 【为什么不能直接 max_chars=2500】
+                    # 那样拿到的是正文**开头** 2500 字，而实测真实页面
+                    # 长度是 17k~195k 字，开头往往只是导语和目录：
+                    #
+                    #     GAIA-117「1928 奥运会哪国参赛选手最少」答案 Cuba
+                    #     全文 17,465 字，'| Cuba | 1 |' 在第 11,426 字
+                    #     → 头部 2500 字**必然**拿不到
+                    #
+                    # 关键点在于：**多抓字数几乎不额外花钱**。整个页面
+                    # 无论如何都已经下载完了，`max_chars` 只是下载之后的
+                    # 一次字符串截断。所以"截开头"纯粹是在白白丢掉
+                    # 已经付费拿到的内容。
+                    max_chars=rag_config.L4_FETCH_FULL_CHARS,
+                    batch_timeout=rag_config.L4_FETCH_TIMEOUT,
+                )
+                # 再按 query 实词把每页裁到预算内，保留**相关的**那几段
+                # 而非开头几段。纯字符串扫描，无模型调用、无网络往返。
+                if pages:
+                    kws = _query_keywords(query)
+                    if kws:
+                        budget = rag_config.L4_FETCH_MAX_CHARS
+                        pages = {
+                            u: (focus_windows(
+                                t, kws,
+                                window=max(budget // 3, 400), top_k=3,
+                            ) if len(t) > budget else t)
+                            for u, t in pages.items()
+                        }
+            except Exception as e:
+                # 抓取是**增强**而非必需：任何失败都只是退回 snippet 模式。
+                print(f"[L4] 正文抓取失败，退回 snippet: {type(e).__name__}: {e}")
+                pages = {}
+
         out: list[Passage] = []
         for i, r in enumerate(results):
             # ⚠️ 注意：这个 score 是**位次的线性衰减**，不是相似度。
@@ -405,7 +507,6 @@ class L4WebLayer:
             #    正因如此，它绝对不能和 L2/L3 的 BGE 余弦直接比大小——
             #    这正是 引入 calibration 的核心动因。
             score = 1.0 - i * 0.05
-
             # ══════════════════════════════════════════════════════════
             # snippet 噪声清洗（零成本，见 rag/textclean.py）
             # ══════════════════════════════════════════════════════════
@@ -429,18 +530,35 @@ class L4WebLayer:
             #
             # clean_snippet 内部有兜底：清洗后不足原文 30% 就放弃清洗、
             # 原样返回，所以这一步**不可能**把证据洗空。
+            url = r.get("url", "")
             text = clean_snippet(r.get("snippet", ""))
+
+            # 正文优先。仍要求"正文明显比 snippet 长"才替换：
+            # 有些站点的抽取结果只是一句导航文案，比 snippet 还差，
+            # 无条件替换会造成负优化。
+            page_text = pages.get(url, "")
+            has_full_text = bool(page_text) and len(page_text) > len(text)
+            if has_full_text:
+                text = page_text
 
             out.append(Passage(
                 text=text,
                 title=r.get("title", ""),
-                url=r.get("url", ""),
+                url=url,
                 score=score,
                 layer=self.name,
                 metadata={
                     "rank": i,
+                    # 标记来源形态，供可观测与调试
+                    # （"这题答错了，是因为没抓到正文吗？"）
+                    "full_text": has_full_text,
                     # 位次 → 概率。校准后 top1≈0.77、rank5≈0.39，
                     # 反映"搜索引擎首条通常靠谱但不保证"的真实可信度。
+                    #
+                    # ⚠️ 抓到正文**不**在这里加分：位次校准反映的是
+                    # "这条结果与 query 相关的概率"，而正文只是让同一条
+                    # 结果的内容更完整，并没有提高它的相关性。
+                    # 混进来会让 calibration 的语义失真。
                     "calibrated": round(
                         rag_calibration.calibrate(self.name, score), 4
                     ),
