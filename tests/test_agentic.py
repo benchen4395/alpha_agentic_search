@@ -2207,3 +2207,81 @@ class TestL4RelevantTruncation:
         assert C.L4_FETCH_FULL_CHARS > C.L4_FETCH_MAX_CHARS * 4, (
             f"先抓 {C.L4_FETCH_FULL_CHARS} 字、预算 {C.L4_FETCH_MAX_CHARS} 字："
             "抓取量太接近预算时，'按相关度裁剪'就退化成了'取开头'")
+
+
+class TestL4WindowGuards:
+    """把"窗口裁剪的两条保护"钉死。
+
+    这两条都不是设计时想到的，而是 A/B 实测出现**回退**后才补上的：
+    最初版本 3/6 → 5/6，但 GAIA-101 从命中变成不命中。
+    补上保护后 3/6 → 6/6，零回退。
+    """
+
+    def _stub(self, monkeypatch, page: str):
+        from src.rag import layers as L
+        import src.tools.browser as B
+        monkeypatch.setattr(L, "web_search", lambda q, top_k=5: [
+            {"title": "t", "url": "https://e.org/p", "snippet": "s"}])
+        monkeypatch.setattr(L.rag_config, "L4_FETCH_PAGE", True)
+        monkeypatch.setattr(B, "fetch_many",
+                            lambda urls, **kw: {"https://e.org/p": page})
+        return L
+
+    def test_head_is_always_kept(self, monkeypatch):
+        """页首必须保留 —— 标题/导语/书名/署名都在那里，常常就是答案本身。
+
+        实测 GAIA-101（问某本书的完整标题）答案就在页首，纯按关键词
+        挑窗口把它挑掉了。留头只花 1/3 预算，换"头部答案永不丢"。
+        """
+        title = "COMPLETE TITLE: Five Hundred Things To Eat Before It Is Late"
+        page = (title + "\n"
+                + "unrelated filler about restaurants. " * 300
+                + "Ali Khan Cheap Eats New Mexico James Beard " * 60)
+        L = self._stub(monkeypatch, page)
+        ps = L.L4WebLayer().search(
+            "Ali Khan Cheap Eats New Mexico James Beard book", top_k=5)
+        joined = " ".join(p.text for p in ps)
+        assert "Five Hundred Things To Eat" in joined, (
+            "页首的答案被关键词挑窗口挤掉了（缺少'永远保留开头'的保护）")
+
+    def test_slightly_over_budget_is_not_fragmented(self, monkeypatch):
+        """只略微超预算时直接截断，不要切成碎片。
+
+        窗口化会丢掉段间上下文；只有"可扔的远多于要留的"才值得。
+        """
+        from src.rag import config as C
+        page = "A" * int(C.L4_FETCH_MAX_CHARS * 1.2)
+        L = self._stub(monkeypatch, page)
+        ps = L.L4WebLayer().search("some real keywords here", top_k=5)
+        assert "\n...\n" not in ps[0].text, (
+            "略微超预算的页面被窗口化切碎了")
+        assert len(ps[0].text) <= C.L4_FETCH_MAX_CHARS
+
+    def test_budget_never_exceeded(self, monkeypatch):
+        """留头 + 窗口拼接之后仍不得突破预算。
+
+        否则等于用挤占其它层的证据预算来换命中率 —— 那不是净收益。
+        """
+        from src.rag import config as C
+        page = ("Cuba athletes 1928 " * 50 + "filler " * 20000)
+        L = self._stub(monkeypatch, page)
+        ps = L.L4WebLayer().search("Cuba athletes 1928 Olympics", top_k=5)
+        for p in ps:
+            assert len(p.text) <= C.L4_FETCH_MAX_CHARS, (
+                f"单段 {len(p.text)} 字 > 预算 {C.L4_FETCH_MAX_CHARS}")
+
+    def test_deep_answer_still_reachable(self, monkeypatch):
+        """留头之后，正文深处的答案仍然要能被挑出来。
+
+        这条防的是"为了修 GAIA-101 而把 GAIA-117 弄坏" —— 两条保护
+        必须同时成立，不能互相抵消。
+        """
+        page = ("intro and navigation. " * 100
+                + "filler. " * 3000
+                + "| Cuba | 1 | Panama | 1 |"
+                + " tail. " * 2000)
+        L = self._stub(monkeypatch, page)
+        ps = L.L4WebLayer().search(
+            "Cuba athletes 1928 Summer Olympics", top_k=5)
+        joined = " ".join(p.text for p in ps)
+        assert "Cuba" in joined, "深处的答案没被挑出来（留头把窗口预算吃光了？）"

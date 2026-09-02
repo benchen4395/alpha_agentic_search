@@ -403,7 +403,7 @@ do does did done have has had will would can could should may might
 """.split())
 
 
-def _query_keywords(query: str, limit: int = 8) -> list[str]:
+def _query_keywords(query: str, limit: int = 20) -> list[str]:
     """从 query 里取用于窗口打分的实词。
 
     只做**廉价**的处理：切词 + 去停用词 + 去重。刻意不引入分词器或
@@ -423,6 +423,18 @@ def _query_keywords(query: str, limit: int = 8) -> list[str]:
 
     丢的恰恰是最有定位能力的稀有词（人名、国名），正是窗口打分最需要的。
     所以中文放宽到 2 字，英文仍保持 3 字。
+
+    ⚠️ `limit` 必须给得宽松。它是按**词在 query 里的位置**截断的，
+    而位置和有用程度毫无关系 —— 截断等于随机丢关键词。实测 limit=8 时：
+
+        'Ali Khan Cheap Eats New Mexico restaurant James Beard book'
+        → ['Ali','Khan','Cheap','Eats','New','Mexico','restaurant','James']
+          最有定位力的 'Beard' 和 'book' 正好被截掉，
+          而占了名额的 'New' / 'restaurant' 在餐厅类页面里满地都是
+
+    该题因此从命中变为不命中。正确的分工是：**要不要采信某个词，
+    交给 `focus_windows` 的稀有度权重去决定**（高频泛词自然被降权），
+    这里只负责别把词丢掉。limit 仅用于防御超长 query 带来的扫描开销。
     """
     toks = re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]+", query or "")
     out: list[str] = []
@@ -484,17 +496,34 @@ class L4WebLayer:
                 )
                 # 再按 query 实词把每页裁到预算内，保留**相关的**那几段
                 # 而非开头几段。纯字符串扫描，无模型调用、无网络往返。
+                #
+                # ⚠️ 两条保护，都是被实测反例逼出来的：
+                #
+                # ① 只在正文**显著**超预算时才窗口化（L4_WINDOW_MIN_RATIO）。
+                #    窗口化会把正文切成不连续的片段，段间上下文全丢。
+                #    只有"可扔的远多于要留的"时，挑选才盖得住碎片化代价。
+                #
+                # ② **永远保留开头一段**。页面头部系统性地更有信息量 ——
+                #    标题、副标题、导语、书名、作者署名都在那里，而这些
+                #    恰恰常常就是答案本身。实测 GAIA-101（问某本书的完整
+                #    标题）答案就在页首，纯按关键词挑窗口反而把它挑掉了。
+                #    留头的成本只有 1/3 预算，换来的是"头部答案永不丢"。
                 if pages:
                     kws = _query_keywords(query)
                     if kws:
                         budget = rag_config.L4_FETCH_MAX_CHARS
-                        pages = {
-                            u: (focus_windows(
-                                t, kws,
-                                window=max(budget // 3, 400), top_k=3,
-                            ) if len(t) > budget else t)
-                            for u, t in pages.items()
-                        }
+                        floor = int(budget * rag_config.L4_WINDOW_MIN_RATIO)
+                        win = max(budget // 3, 400)
+                        trimmed: dict[str, str] = {}
+                        for u, t in pages.items():
+                            if len(t) <= floor:
+                                trimmed[u] = t[:budget]
+                                continue
+                            head = t[:win]
+                            rest = focus_windows(
+                                t[win:], kws, window=win, top_k=2)
+                            trimmed[u] = (head + "\n...\n" + rest)[:budget]
+                        pages = trimmed
             except Exception as e:
                 # 抓取是**增强**而非必需：任何失败都只是退回 snippet 模式。
                 print(f"[L4] 正文抓取失败，退回 snippet: {type(e).__name__}: {e}")
