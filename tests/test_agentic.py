@@ -2021,3 +2021,65 @@ class TestSearcherProviderLimits:
 
         searcher._tavily("蒂姆·库克 出生地", 3, False)
         assert seen["q"] == "蒂姆·库克 出生地"
+
+
+# ============================================================
+#            深读窗口选取：稀有词不能被泛词淹掉
+# ============================================================
+class TestFocusWindowRarity:
+    def test_rare_decisive_term_beats_frequent_generic_term(self):
+        """低频决定性词必须赢过高频泛词 —— 否则深读会把答案筛掉。
+
+        【实测来源】GAIA-117「1928 奥运会哪国参赛选手最少」，答案 Cuba。
+        维基条目里各关键词的全文词频：
+
+            '1928'     41 次     ← 泛词，几乎每段都有
+            'athletes'  5 次
+            'cuba'      1 次     ← 唯一决定答案的词
+            'least'     0 次
+
+        朴素计分（数出现次数）下，堆满 `1928` 的窗口得 9 分，
+        而含 `cuba` 的窗口只有 3 分、排名第 18 —— 远在 top_k=3 之外。
+        答案就在第 11,426 字的 `| Cuba | 1 |` 表格行，深读却读不到。
+
+        【为什么这个 bug 特别值得钉死】
+        它让一个"看起来在正常工作"的能力静默失效：loop 有 56% 的跳
+        选了 `visit`，动作选得对，可这个动作本身把答案筛掉了。
+        于是 agentloop（5.85× 成本）的正确率和朴素的 suggest3 打平
+        —— 从指标上完全看不出深读坏了，只会以为"多跳没用"。
+        """
+        from src.tools.browser import focus_windows
+
+        # 复刻真实结构：泛词密集区在前，决定性词孤零零在后。
+        noise = ("1928 Summer Olympics 1928 report 1928 summary "
+                 "athletes parade 1928 ceremony ") * 40
+        answer = "NATION TABLE | Cuba | 1 | Panama | 1 | Total | 2883 |"
+        text = noise + ("filler text. " * 200) + answer + ("tail. " * 200)
+        assert len(text) > 1200 * 3, "样本必须比 top_k 个窗口更长才有意义"
+
+        out = focus_windows(text, ["Cuba", "athletes", "1928", "least"])
+        assert "Cuba" in out, (
+            "含决定性稀有词 'Cuba' 的窗口被高频词 '1928' 挤出了 top_k")
+
+    def test_zero_hit_keyword_does_not_break_scoring(self):
+        """全文一次都没出现的词不得参与计分（如上例的 'least'）。"""
+        from src.tools.browser import focus_windows
+
+        text = ("aaa bbb ccc " * 300) + " UNIQUEMARKER " + ("ddd " * 300)
+        out = focus_windows(text, ["UNIQUEMARKER", "notpresentatall"])
+        assert "UNIQUEMARKER" in out
+
+    def test_no_keyword_matches_falls_back_to_head(self):
+        """一个关键词都没命中时退回开头 —— 此时没有更好的猜测。"""
+        from src.tools.browser import focus_windows
+
+        text = "x" * 5000
+        out = focus_windows(text, ["nowhere", "absent"])
+        assert out == text[:1200]
+
+    def test_short_text_returned_as_is(self):
+        """短于一个窗口的正文原样返回，不做无意义的扫描。"""
+        from src.tools.browser import focus_windows
+
+        assert focus_windows("短正文", ["随便"]) == "短正文"
+        assert focus_windows("", ["x"]) == ""

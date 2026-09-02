@@ -236,6 +236,37 @@ def focus_windows(text: str, keywords: list[str], *,
         kws=['Cantora','studio album','2009'] → 头部✗  多窗口✓
         kws=['1966','album']                  → 头部✗  多窗口✓
 
+    【为什么按"稀有度"加权，而不是数关键词出现次数】
+    朴素计分 `sum(seg.count(t) for t in toks)` 有一个致命偏差：
+    **高频泛词会把低频决定性词淹掉**。实测 GAIA-117
+    （"1928 奥运会哪国参赛选手最少"，答案 Cuba）在维基条目里：
+
+        '1928'     全文出现 41 次      ← 泛词，几乎每段都有
+        'athletes' 全文出现  5 次
+        'cuba'     全文出现  1 次      ← 唯一决定答案的词
+        'least'    全文出现  0 次
+
+    于是含 `cuba` 的窗口只得 3 分，而堆满 `1928` 的窗口得 9 分：
+
+        分=9 起点=16200 含cuba=False       ← top-3 全被泛词窗口占据
+        分=9 起点=15900 含cuba=False
+        分=9 起点=15600 含cuba=False
+        含 cuba 的窗口最高分 3 分，排名第 18   ← 远在 top_k 之外
+
+    答案就在第 11,426 字的 `| Cuba | 1 |` 表格行里，**深读却读不到它**。
+    这直接解释了一个反直觉的评测现象：loop 有 56% 的跳选了 `visit`，
+    可 agentloop 的正确率仍和朴素的 suggest3 打平 —— 动作选对了，
+    但**这个动作本身把答案筛掉了**。
+
+    修法沿用信息检索里 IDF 的思想：一个在全文到处都有的词，
+    **没有定位能力**。所以按 `1/全文出现次数` 加权：
+
+        cuba (1 次)  → 权重 1.00      每命中一次贡献 1.00
+        1928 (41 次) → 权重 0.024     命中 41 次也只贡献 1.00
+
+    这样"稀有词命中一次"就能压过"泛词命中十次"。全文一次都没出现的词
+    （如 `least`）直接跳过，不参与计分也不干扰权重。
+
     纯字符串扫描、无模型调用：它服务于 loop 的每一次 visit，
     不能引入额外的 LLM 延迟。
 
@@ -255,12 +286,24 @@ def focus_windows(text: str, keywords: list[str], *,
     if not toks or len(text) <= window:
         return text[:window * top_k]
 
-    scored: list[tuple[int, int]] = []
     low = text.lower()
+
+    # 稀有度权重：全文越常见 → 定位能力越弱 → 权重越低。
+    # 出现 0 次的词直接不要（它既不贡献信息，留着还要白扫一遍）。
+    weights: dict[str, float] = {}
+    for t in set(toks):
+        n = low.count(t)
+        if n > 0:
+            weights[t] = 1.0 / n
+    if not weights:
+        return text[:window]           # 一个关键词都没出现
+
+    scored: list[tuple[float, int]] = []
     for start in range(0, max(len(text) - window, 1), step):
         seg = low[start:start + window]
-        scored.append((sum(seg.count(t) for t in toks), start))
-    scored.sort(reverse=True)
+        scored.append((sum(seg.count(t) * w for t, w in weights.items()), start))
+    # 只按分数倒序；起点升序作为稳定的次级键（同分取更靠前的窗口）。
+    scored.sort(key=lambda x: (-x[0], x[1]))
 
     picked: list[int] = []
     for score, start in scored:
