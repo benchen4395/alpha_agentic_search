@@ -542,6 +542,25 @@ def main() -> int:
     arm_names = [a for a in args.arms.split(",") if a in ARMS]
     rows: list[dict] = []
 
+    # ════════════════════════════════════════════════════════════════════
+    # 连续失败熔断
+    # ════════════════════════════════════════════════════════════════════
+    # ⚠️ 这是被一次真实事故逼出来的：LLM 账户余额耗尽（402），
+    # 从第 4 题起 441/450 次调用全部失败，可评测**照跑了 2 小时**、
+    # 写出 138KB 结果文件、报表打印「三臂各 1%」—— 没有任何一处
+    # 提示 98% 的调用失败了。差一点就把这个数字当成
+    # 「BrowseComp-zh 上 loop 无效」的结论。
+    #
+    # 【为什么必须熔断而不是只在末尾告警】
+    # 末尾告警救不回已经烧掉的 2 小时墙钟；而 402/401/配额类错误
+    # 是**不会自愈**的（与网络抖动不同），继续跑纯属浪费。
+    #
+    # 【为什么阈值取"连续"而非"累计"】
+    # 网络抖动是零散的，基建故障是连续的。用连续计数才能把两者分开：
+    # 一次成功就清零，因此只有真正持续性的故障才会触发。
+    consec_fail = 0
+    FAIL_FAST_N = int(os.getenv("EVAL_FAIL_FAST_N", "12"))
+
     for n, c in enumerate(cases, 1):
         print(f"\n{'='*88}\n[{n}/{len(cases)}] {c.cid} (L{c.level}) "
               f"{c.question[:70]}…\n  gold: {c.answer}")
@@ -558,7 +577,25 @@ def main() -> int:
                              "arm": a, "ok": False, "ms": 0.0,
                              "timeout": isinstance(e, TimeoutError),
                              "err": str(e)[:200]})
+                consec_fail += 1
+                if consec_fail >= FAIL_FAST_N:
+                    print(f"\n{'='*88}")
+                    print(f"🛑 连续 {consec_fail} 次调用失败，判定为基建故障，"
+                          f"提前终止。")
+                    print(f"   最后一条错误：{str(e)[:180]}")
+                    print("   继续跑只会烧墙钟且产出不可信的数字"
+                          "（余额/鉴权类错误不会自愈）。")
+                    print(f"   已完成 {n-1}/{len(cases)} 题，"
+                          f"明细仍会写入以便排查。")
+                    print(f"{'='*88}")
+                    outp = Path(args.out)
+                    outp.parent.mkdir(parents=True, exist_ok=True)
+                    outp.write_text(json.dumps(rows, ensure_ascii=False,
+                                               indent=1))
+                    _report(rows, arm_names)
+                    return 2
                 continue
+            consec_fail = 0     # 一次成功就清零：只熔断**持续性**故障
             dt = (time.perf_counter() - t0) * 1000
             # 空答案单独标记：它是**基建故障**（如 max_tokens 被推理链吃光、
             # 上游截断），不是模型答错。混进准确率会让难题被静默判负，
@@ -631,6 +668,33 @@ def _report(rows: list[dict], arm_names: list[str]) -> None:
             return f"{'—':>16}"
         ok = sum(1 for x in sel if x["ok"])
         return f"{ok}/{len(sel)} ({ok/len(sel)*100:.0f}%)".rjust(16)
+
+    # ════════════════════════════════════════════════════════════════════
+    # 调用失败体检 —— 必须放在准确率**之前**打印
+    # ════════════════════════════════════════════════════════════════════
+    # 顺序不是排版问题：失败的调用会被记成 ok=False，和「答错」
+    # 混在同一个分母里。一旦失败率不低，下面那张准确率表就是**假的**，
+    # 必须先看见这一条再看数字。
+    #
+    # 真实事故：LLM 余额耗尽后 441/450 次调用失败，报表却平静地
+    # 打印「三臂各 1%」，看起来像一个可以解读的结论。
+    errs = [x for x in rows if x.get("err")]
+    if errs:
+        rate = len(errs) / max(len(rows), 1)
+        print(f"\n\n{'='*88}")
+        print(f"⛔ 检出 {len(errs)}/{len(rows)} 次**调用失败**"
+              f"（占 {rate:.0%}）—— 这不是答错，是没跑成。")
+        kinds = collections.Counter(
+            (x["err"] or "").split(":")[0][:60] for x in errs)
+        for k, v in kinds.most_common(4):
+            print(f"     {v:5}  {k}")
+        by_arm = collections.Counter(x["arm"] for x in errs)
+        print(f"   分布：{dict(by_arm)}")
+        if rate > 0.05:
+            print("   ⚠️⚠️ 失败率 >5%，**下面的准确率不可信**："
+                  "失败被记成 ok=False，\n"
+                  "        与「答错」混在同一个分母里。修掉再看数。")
+        print(f"{'='*88}")
 
     print(f"\n\n{'='*88}\n准确率（严格口径为主，宽松口径对照）\n{'='*88}")
     print(f"{'arm':<10}{'严格':>14}{'宽松':>14}{'疑似假阳性':>12}"
