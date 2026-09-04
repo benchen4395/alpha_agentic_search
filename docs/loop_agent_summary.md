@@ -319,3 +319,97 @@ bcz loaded 289 → retriever built → WARMUP OK → RETRIEVE OK 6
 3. 若显著，成本比是多少？值不值 3.7 倍 LLM。
 4. 与 GAIA 的结论对比 —— 若 BCZ 显著而 GAIA 不显著，
    那就**证实了「GAIA 是错误的选题」这个假设**，而不是 loop 无用。
+
+---
+
+## 十一、BCZ 正式跑通前踩的三个坑（2026-09-04）
+
+余额充值后并没有直接跑起来，而是连撞三个问题。记录下来，因为**其中两个
+曾让我做出错误判断**，而错误判断的代价是几小时的空等。
+
+### 11.1 供应商切换：DeepSeek 402 只挂掉一半阶段
+
+充值后先做了逐阶段连通性测试，结果：
+
+```
+summary        ✅  （TokenVerse）
+planner        ❌  402 Insufficient Balance （DeepSeek）
+search_agent   ❌  402
+verifier       ❌  402
+```
+
+**这个检查省下了 14 小时。** 如果直接开跑：`planner`/`search_agent`/
+`verifier` 全在 DeepSeek 上，agentloop 会全线失败；而 baseline 只用
+`summary`，反而正常。结论会变成「loop agent 一无是处」——**完全是假的**。
+
+修法是把全部阶段统一切到 TokenVerse/`deepseek-v4-pro`。顺带查明
+TokenVerse 上只有 `deepseek-v4-pro`，`deepseek-v4-flash`/`v3`/`chat`
+均 404（`rewriter` 此前配的 flash 其实一直是坏的）。
+
+> **规则**：多供应商配置下，「API 通不通」必须**逐阶段**测，不能只测一个。
+> 部分失败比全部失败危险得多 —— 它会产出一份看起来能解读的假结果。
+
+### 11.2 pyarrow 线程池死锁（真 bug）
+
+评测启动后 15 分钟零进度，CPU 掉到 0%。`sample` 抓栈：
+
+```
+主线程          lock_PyThread_acquire_lock → _pthread_cond_wait
+另外 7 个线程   arrow::internal::ThreadPool → 全在 cond_wait
+```
+
+主线程持锁等 pyarrow、pyarrow 等主线程 —— 互等死锁。
+
+触发条件是**读完 parquet 之后再去建检索器**：torch/bge-m3 会起自己的
+线程池，底层 OpenMP 与 arrow 抢同一批资源。两者单独都正常，凑在一起才死。
+
+这解释了我此前一个长期困惑：为什么单独跑 `load_bcz` + 建检索器的探针
+30 秒就通过，从来复现不出卡顿 —— **探针的路径不够完整**。
+
+修法（`_read_parquet`，两道措施缺一不可）：
+`use_threads=False` + 读完立刻 `set_cpu_count(1)`。
+验证：修复前 15 分钟 0 进度 → 修复后 31s warmup、37.7s 检索完成。
+
+### 11.3 stdout 块缓冲 —— 让我三次误判成死锁
+
+这是最耗时间的一个，而且**根本不是 bug**。
+
+`nohup ... > log` 时 print 走块缓冲（4KB 不满不刷）。于是 15 分钟里
+日志只有 1181 字节、一道题都看不到，进程 CPU 还在 0%~30% 之间跳。
+
+我据此三次判定「又死锁了」，先后怀疑并逐个验证：
+
+| 怀疑对象 | 验证方式 | 结论 |
+|---|---|---|
+| pyarrow 线程池 | sample 抓栈 | ✅ 真 bug（见 11.2） |
+| `_LLM_POOL` 模块级线程池 | 写探针 import 该模块 | ❌ 27s 通过，无关 |
+| Metal/MPS GPU 争抢 | 相同 caffeinate+重定向跑探针 | ❌ 26.8s 通过，无关 |
+| KG 的 O(n²) mention 查询 | 直接测最长题干 | ❌ 最多 2.9s，非瓶颈 |
+
+真相：**它一直在正常算题**。加 `-u` 后立刻看到
+
+```
+[1/150] BCZ-280  baseline ❌ 11487ms | suggest3 ❌ 39168ms | agentloop ❌ 23236ms
+```
+
+已把 `sys.stdout.reconfigure(line_buffering=True)` 固化进评测脚本
+（不能指望每次都记得加 `-u`）。
+
+> **两条教训**：
+> 1. `%cpu` 瞬时值判死活是不可靠的 —— MPS 计算期采样到 0.0% 很常见。
+>    我为此反复误判，应当先确认**输出通道本身**是否可信。
+> 2. 探针复现不出问题时，第一反应应该是「探针的路径不完整」，
+>    而不是「问题不存在」。11.2 就是这么漏掉的。
+
+### 11.4 当前运行状态
+
+150 题、三臂，约 75s/题，预计 3 小时。前 13 题：
+
+```
+baseline   1/12
+suggest3   0/11
+agentloop  4/12     ← 首次看到 agentloop 明显领先
+```
+
+⚠️ **但 12 题的样本量下这个差距读不出任何东西**（噪声底线 18%，
+McNemar 需要更多不一致样本）。等 150 题跑完再做配对检验。
