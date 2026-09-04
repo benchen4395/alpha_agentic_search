@@ -36,6 +36,39 @@ from pathlib import Path
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
+
+def _read_parquet(path: Path):
+    """单线程读 parquet，读完立刻收掉 pyarrow 线程池。
+
+    ⚠️ 这个函数存在的唯一理由是一次**真实死锁**，别改回 pd.read_parquet：
+
+    BCZ 评测启动后 15 分钟一道题都没出，CPU 掉到 0.0%。`sample` 抓栈：
+        主线程   lock_PyThread_acquire_lock → _pthread_cond_wait
+        另外 7 个 arrow::internal::ThreadPool 线程全在 cond_wait
+    主线程持锁等 pyarrow、pyarrow 等主线程 —— 互等死锁。
+
+    触发条件是**读 parquet 之后**又去建检索器（torch/bge-m3 起自己的
+    线程池、且底层 OpenMP 与 arrow 抢同一批资源）。所以单独跑
+    load_bcz 的探针永远复现不出来，只有完整评测路径才会卡 ——
+    这也是它此前一直被误判成「bge-m3 冷启动慢」的原因。
+
+    两道措施缺一不可：
+      · use_threads=False —— 不要为一个几 MB 的文件起线程池；
+      · 读完 set_cpu_count(1) —— 已建好的池子要立刻缩掉，
+        否则残留线程仍会参与后面的锁竞争。
+    """
+    import pyarrow.parquet as pq
+    import pyarrow
+    tbl = pq.read_table(path, use_threads=False)
+    df = tbl.to_pandas(use_threads=False)
+    del tbl
+    try:
+        pyarrow.set_cpu_count(1)
+        pyarrow.set_io_thread_count(1)
+    except Exception:
+        pass
+    return df
+
 # ── GAIA 里需要读附件才能做的题：本系统无此能力，直接排除 ──
 _FILE_HINT = re.compile(
     r"attached|the file|this file|spreadsheet|xlsx|\.csv|\.pdf|\.mp3|\.png|"
@@ -70,11 +103,10 @@ class Case:
 
 def load_gaia(limit: int = 0, levels: tuple[str, ...] = ("1", "2", "3"),
               exclude_file_tasks: bool = True) -> list[Case]:
-    import pandas as pd
     p = DATA_DIR / "gaia_val.parquet"
     if not p.exists():
         raise FileNotFoundError(f"缺 {p}，先看 evals/README.md 拉数据")
-    df = pd.read_parquet(p)
+    df = _read_parquet(p)
     out: list[Case] = []
     for i, row in df.iterrows():
         lvl = str(row["Level"])
@@ -93,11 +125,10 @@ def load_gaia(limit: int = 0, levels: tuple[str, ...] = ("1", "2", "3"),
 
 
 def load_bcz(limit: int = 0, topics: tuple[str, ...] = ()) -> list[Case]:
-    import pandas as pd
     p = DATA_DIR / "bcz_plain.parquet"
     if not p.exists():
         raise FileNotFoundError(f"缺 {p}（需先解密），见 evals/README.md")
-    df = pd.read_parquet(p)
+    df = _read_parquet(p)
     out: list[Case] = []
     for i, row in df.iterrows():
         topic = str(row["Topic"])
