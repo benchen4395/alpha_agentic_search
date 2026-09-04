@@ -35,6 +35,19 @@ import re
 import statistics
 import sys
 import time
+# ── stdout 行缓冲：评测必须能被实时观测 ──────────────────────────────
+# 踩过的坑：nohup 重定向到文件时 print 是**块缓冲**（4KB 不满不刷），
+# 于是 15 分钟里日志只有 1181 字节、一行题目都看不到。
+# 我据此三次误判成「死锁」，甚至去抓了 sample 栈 —— 实际一直在正常算题。
+# 一轮评测要跑十几个小时，看不见进度就等于无法判断死活，必须行缓冲。
+# （命令行加 -u 也可以，但不能指望每次都记得。）
+import sys as _sys
+try:
+    _sys.stdout.reconfigure(line_buffering=True)
+    _sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
