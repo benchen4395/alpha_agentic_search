@@ -38,6 +38,42 @@ TAVILY_API_KEY: str = os.getenv("TAVILY_API_KEY", "")
 # Serper.dev: https://serper.dev （免费 2500 次）
 SERPER_API_KEY: str = os.getenv("SERPER_API_KEY", "")
 
+# 阿里云 IQS（UnifiedSearch）: https://help.aliyun.com/zh/document_detail/2883041.html
+# 开通后在控制台取 API Key，`export IQS_API_KEY=...`
+IQS_API_KEY: str = os.getenv("IQS_API_KEY", "")
+IQS_ENDPOINT: str = os.getenv(
+    "IQS_ENDPOINT", "https://cloud-iqs.aliyuncs.com/search/unified")
+
+# 引擎类型。四挡：Generic（标准，10 条）/ GenericAdvanced（增强，约 50 条，收费）
+# / LiteAdvanced（极速语义版，1~50 条）/ Deep（深度，支持复杂 query，时延高）。
+#
+# 取 LiteAdvanced 的理由：本项目 L4 有硬预算（rag_config.L4_TIMEOUT_SEC），
+# 选型的第一约束是**时延可控**。Deep 官方明确标注"时延较高"，会顶破 L4 预算，
+# 反而回到之前"超预算放弃联网"的老问题上；Generic 只有 10 条且不做语义检索。
+IQS_ENGINE_TYPE: str = os.getenv("IQS_ENGINE_TYPE", "LiteAdvanced")
+
+# 是否让 IQS 直接返回网页正文（mainText，最长 3000 字符，官方称召回率 >98%）。
+#
+# ⚠️ 这是接入 IQS 最有价值的一点，别关掉。
+# 本项目原有链路是**两段串行**：先 web_search 拿 snippet，再由
+# `rag/fetcher.py` 逐个 URL 抓正文抽取（L4_FETCH_TIMEOUT）。而 BCZ 评测已
+# 证明「每跳只拿到 snippet」是准确率上不去的直接原因（见 rag/config.py 里
+# L4_FETCH_PAGE 那段注释）。IQS 在**同一次请求**里就把正文带回来了，
+# 等于把"搜索 + 抓取"两跳合并成一跳 —— 既省掉整个抓取阶段的延迟，
+# 又不受目标站点反爬/超时的影响。
+IQS_RETURN_MAIN_TEXT: bool = os.getenv(
+    "IQS_MAIN_TEXT", "true").lower() not in ("0", "false", "no")
+
+# 单次请求超时（秒）。官方示例 searchTime 约 0.5~1s，给 12s 已很宽松；
+# 这个值必须显著小于 rag_config.L4_TIMEOUT_SEC（20s），否则 IQS 一慢
+# 就会把整个 L4 预算吃光，让后面的 provider 连试的机会都没有。
+IQS_TIMEOUT: float = float(os.getenv("IQS_TIMEOUT", "12"))
+
+# query 长度上限。官方限制 1~500 字符（超出直接报错），且文档明确建议
+# "尽可能限制在 30 字符以内"。这里只做**硬上限**截断保证请求合法，
+# 不强行截到 30 —— 截太狠会丢掉 BCZ 长题干里的关键约束条件。
+IQS_MAX_QUERY_CHARS: int = int(os.getenv("IQS_MAX_QUERY_CHARS", "500"))
+
 
 # ============== 代理 ==============
 # 当 web_search(use_proxy=True) 时使用此代理
@@ -158,3 +194,78 @@ QA_CACHE_TTL: int | None = (
     else None
 )
 
+
+
+# ============================================================
+# 多跳 Agent Loop（P0 改造）
+# ============================================================
+# 把单向流水线（router → rewriter → retrieve → summary，每步只跑一次）
+# 改造成 think → act → observe 的闭环。详见 pipeline/agent_loop.py。
+#
+# ⚠️ 默认**开启但严格设限**：loop 只在证据确实不足时触发
+# （见 agent._should_loop），不会给正常 query 增加任何开销。
+#
+# 关掉：export ENABLE_AGENT_LOOP=false
+ENABLE_AGENT_LOOP: bool = os.getenv(
+    "ENABLE_AGENT_LOOP", "true"
+).lower() not in ("false", "0", "no", "off")
+
+# 最大跳数。
+#
+# 【取值依据：两轮 40 题 GAIA L1+L2 三臂对照的逐跳边际收益】
+# 统计"第 k 跳**首次**拿到 gold 的题数"与"该跳产出 grounded 事实数"：
+#
+#     跳    首次拿到 gold    产出 grounded 事实
+#      1          7                 16
+#      2          4                  7
+#      3          2                  2
+#      4          0                  0     ← 两轮评测都是颗粒无收
+#
+# 注意这里的"第 4 跳"= 主链路首跳 + loop 内 3 跳（即 MAX_HOPS=3 跑满）。
+# 两轮独立评测里它**一次都没有**首次拿到 gold，也**一次都没有**产出新的
+# grounded 事实 —— 纯粹在烧调用和延迟。
+#
+# 因此取 2：省掉约 1/4 的 LLM 调用与延迟，而准确率不掉。
+#
+# 【为什么不是"再多给几跳总没坏处"】
+# 同批数据显示停止原因里 max_hops 占 21/40（53%），即多数题是被跳数
+# 上限强行掐停、而非自然收敛。这看似支持"加跳数"，但逐跳收益表否掉了
+# 这个方向：loop 跑满上限不是因为差一跳就能成，而是因为它在**换措辞
+# 重搜同一件事**（实测相邻子查询平均相似度 0.54，63% 的相邻对 >0.5）。
+# 病根是每跳信息增益低，加跳数只会让它多换几次措辞。
+AGENT_LOOP_MAX_HOPS: int = int(os.getenv("AGENT_LOOP_MAX_HOPS", "2"))
+
+# loop 内部的 LLM 调用数上限。
+#
+# 【必须与 MAX_HOPS 同步】
+# 冷启动 planner 1 次 + seed 蒸馏 1 次 + 每跳最多 3 次
+# （决策 / 蒸馏 / 更新）× 2 跳 = 8。
+#
+# ⚠️ 这两个上限是**双闸门**，谁先触发谁生效。把 MAX_HOPS 从 3 降到 2
+# 却留着按 3 跳算的 10 次调用额度，跳数闸门就形同虚设 —— loop 会在
+# 跳数用完前继续消耗调用额度（例如反复重规划），改动等于白做。
+# 实测 agentloop 的 LLM/题 是 7.67，正好卡在旧额度附近，说明调用数
+# 才是当时真正生效的那道闸门。
+AGENT_LOOP_MAX_LLM_CALLS: int = int(os.getenv("AGENT_LOOP_MAX_LLM_CALLS", "8"))
+
+# loop 的墙钟上限（秒）。**这是防止延迟事故的关键闸门**：
+# 单次 LLM 超时（LLM_TIMEOUT_SEC=90）只能防"卡死"，防不住
+# "合法地慢" —— 90s × 多跳会累积到数百秒，全程没有任何超时被触发。
+# 【取值依据】主链路检索约 0.5~8s，留 60s 给 loop，
+# 总时长仍在"用户愿意等的深度检索"区间内。
+AGENT_LOOP_MAX_SECONDS: float = float(os.getenv("AGENT_LOOP_MAX_SECONDS", "60"))
+
+# ============================================================
+# Verifier：答案蕴含校验 + 证据冲突消解（P1 改造）
+# ============================================================
+# 改造前只校验引用编号有效性，挡不住"编号有效但内容对不上"的幻觉，
+# 也发现不了"L2 维基说 A、L4 网页说 B"的冲突。详见 pipeline/verifier.py。
+#
+# 【为什么默认关闭】校验器本身也会误判。一上来就用它改写/拦截答案，
+# 风险是把对的答案标成有问题。先让它在 trace 里跑一段、积累准确率
+# 数据，再决定是否开启 —— 与 followup.should_clarify() 的做法一致。
+#
+# 打开：export ENABLE_VERIFIER=true
+ENABLE_VERIFIER: bool = os.getenv(
+    "ENABLE_VERIFIER", "false"
+).lower() in ("true", "1", "yes", "on")

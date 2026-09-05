@@ -1,8 +1,11 @@
 # searcher.py
-"""联网检索：缓存 → Tavily → DuckDuckGo → Serper → Bing 兜底。
+"""联网检索：缓存 → IQS → Tavily → Serper → DuckDuckGo → Bing 兜底。
 
 每个 provider 返回原始 list[dict]，统一在 web_search() 末尾标准化为：
   {"title": str, "url": str, "snippet": str}
+
+引擎的**启用与优先级**只由 `web_search()` 里的 `pipeline` 列表决定；
+所有 provider 共同遵守「没配 key 就返回 []」，所以未配置的引擎零开销跳过。
 """
 from __future__ import annotations
 
@@ -178,6 +181,84 @@ def _tavily(query: str, top_k: int, use_proxy: bool) -> list[dict]:
     ]
 
 
+def _iqs(query: str, top_k: int, use_proxy: bool) -> list[dict]:
+    """阿里云 IQS UnifiedSearch（搜文）。
+
+    文档：https://help.aliyun.com/zh/document_detail/2883041.html
+
+    ══════════════════════════════════════════════════════════════════
+    为什么专门接这一家：它能在**一次请求里同时返回正文**
+    ══════════════════════════════════════════════════════════════════
+    本项目 L4 原本是两段串行：
+        ① web_search 拿 snippet（约 150 字）
+        ② rag/fetcher.py 再逐个 URL 抓取正文并抽取（L4_FETCH_TIMEOUT）
+    第 ② 段是纯粹的额外延迟，还要承担目标站点反爬、超时、编码错乱的风险。
+    而 BCZ 150 题评测已经证明「每跳只拿到 snippet」正是准确率上不去的
+    直接原因（见 rag/config.py 里 L4_FETCH_PAGE 那段注释）。
+
+    IQS 开启 `contents.mainText` 后直接返回最长 3000 字符的正文
+    （官方称召回率 >98%），等于把两跳合并成一跳。这里把它填进
+    `body` 字段，下游 `web_search` 的标准化逻辑会原样带进 snippet ——
+    也就是说**无需改动 retriever/fetcher 任何一行**，正文就已经进了证据。
+
+    ⚠️ 关于 numResults 的类型：官方参数表把 advancedParams 标注为
+    map<string, string>，示例里写的是 "numResults": "5"（字符串）。
+    这里显式 str() 转换，不要图省事直接传 int —— 服务端按字符串解析，
+    传 int 可能被判非法参数而整个请求 400，那属于"看起来能跑但线上偶发"
+    的坑。
+
+    错误处理：403 Retrieval.Arrears（欠费）/ 429 Throttling（限流）
+    都会被 `_http_post` 记成一行日志并返回 None，进而降级到下一个
+    provider。这里刻意不做重试 —— IQS 的限流是按账号配额算的，
+    立刻重试只会继续撞墙，把预算浪费在必然失败的请求上，
+    不如让链路快速降级到 Tavily/DDG。
+    """
+    if not config.IQS_API_KEY:
+        return []
+    payload: dict = {
+        # 官方限制 1~500 字符，超出直接报错，必须截断。
+        # 不截到官方"建议"的 30 字符：那会丢掉 BCZ 长题干里的关键约束。
+        "query": query[:config.IQS_MAX_QUERY_CHARS],
+        "engineType": config.IQS_ENGINE_TYPE,
+        "contents": {
+            "mainText": config.IQS_RETURN_MAIN_TEXT,
+            "markdownText": False,
+            # summary 是**收费选项**，且我们下游本来就有蒸馏/重排，
+            # 不需要它再花钱做一次摘要。
+            "summary": False,
+            # rerankScore 默认就是 true，显式写出来是为了表明
+            # "我们依赖它的排序"：下面直接按返回顺序取前 top_k。
+            "rerankScore": True,
+        },
+        "advancedParams": {"numResults": str(top_k)},
+    }
+    data = _http_post(
+        config.IQS_ENDPOINT,
+        json=payload,
+        headers={
+            "Authorization": f"Bearer {config.IQS_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        use_proxy=use_proxy,
+        timeout=config.IQS_TIMEOUT,
+    )
+    if not data:
+        return []
+    out: list[dict] = []
+    for it in (data.get("pageItems") or [])[:top_k]:
+        # 正文优先、snippet 兜底。
+        # mainText 可空（未开启该选项、或该页解析失败时为 null），
+        # 所以这里必须保留 snippet 兜底 —— 只取 mainText 会让解析失败的
+        # 页面变成一条空证据，白占一个融合席位。
+        body = (it.get("mainText") or "").strip() or (it.get("snippet") or "")
+        out.append({
+            "title": it.get("title", ""),
+            "href": it.get("link", ""),
+            "body": body,
+        })
+    return out
+
+
 def _serper(query: str, top_k: int, use_proxy: bool) -> list[dict]:
     if not config.SERPER_API_KEY:
         return []
@@ -233,11 +314,24 @@ def web_search(
 
     检索链路（前一步无结果才走下一步）：
       0) 缓存命中 → 直接返回
-      1) Tavily（有 key）
-      2) DDG
-      3) DDG（关键词截断）
-      4) Serper（有 key）
-      5) Bing HTML 兜底
+      1) IQS 阿里云 UnifiedSearch（有 key）
+      2) Tavily（有 key）
+3) Serper（有 key）
+   4) DDG
+      5) DDG（关键词截断）
+  6) Bing HTML 兜底
+
+    顺序定义在下面的 `pipeline` 列表里，改那一处即可调整引擎与优先级。
+
+    为什么 IQS 排在最前面（不只是因为它是新接的）：
+        ① 它是唯一能在**同一次请求里返回正文**（mainText，3000 字符）的
+           provider。其余几家只给约 150 字 snippet，拿到后还要走
+ `rag/fetcher.py` 再抓一轮正文 —— 而 BCZ 150 题评测已经证明
+     「每跳只拿到 snippet」是准确率上不去的直接原因。少一段串行
+  抓取，等于同时省下延迟与失败率。
+        ② 官方 searchTime 在 0.5~1s 量级，比 DDG 快一到两个数量级，
+           放首位能压低尾延迟（与当初把 Tavily 提到 DDG 前面同理）。
+   ③ 它对中文 query 的召回明显强于 DDG，而 BrowseComp-zh 全是中文题。
 
     为什么 Tavily 排在 DDG 前面：
         DDG 是免 key 的，直觉上应该先试。但它也是链路里**最不稳定**
@@ -263,13 +357,20 @@ def web_search(
             _log(f"缓存命中: {query!r}")
             return cached
 
-    # 1~5) 按顺序尝试 provider；每项是 (label, fn, query)
+    # 1~6) 按顺序尝试 provider；每项是 (label, fn, query)
+  #
+    # ⚠️ 这个列表就是**引擎选择与优先级的唯一入口**：
+    #  调整顺序 = 调整优先级；注释掉一行 = 停用该引擎；
+    #新增一家 = 写个 `_xxx(query, top_k, use_proxy) -> list[dict]` 再插进来。
+    # 所有 provider 共同遵守「没配 key 就立刻返回 []」这条约定，
+    # 因此未配置的引擎是**零开销跳过**，这里不需要加任何 if 判断。
     short = shorten_query(query)
     pipeline = [
+        ("IQS",        _iqs,    query),
         ("Tavily",     _tavily, query),
+        ("Serper",     _serper, query),
         ("DDG",        _ddg,    query),
         ("DDG-short",  _ddg,    short) if short != query else None,
-        ("Serper",     _serper, query),
         ("Bing",       _bing,   query),
     ]
     raw: list[dict] = []
