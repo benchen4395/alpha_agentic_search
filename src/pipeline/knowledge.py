@@ -547,6 +547,25 @@ class KnowledgeState:
         （见 `browser.focus_windows`）。
 
         按 kept_passages 顺序（即检索排名）返回，去重。
+
+        ════════════════════════════════════════════════════════════════
+        为什么要过滤掉一部分域名
+        ════════════════════════════════════════════════════════════════
+        BCZ n=20 实测：24 次深读里 11 次（46%）取不到正文
+        （`_do_visit` 返回空 → `run()` 里 `if not passages: continue`），
+        抓取时间照付、却不产生任何事实。失败的 URL 高度集中在几类
+        **结构上就抓不到正文**的站点：
+
+            m.douyin.com/share/...      短视频分享页，正文在 JS 里
+            wk.baidu.com / docin.com    文库类，登录墙 + 分页加载
+            www.alltrip.cn/...list?p=   聚合列表页，本身没有正文
+
+        这类失败不是网络抖动，**重试多少次都一样**。所以正确的处置
+        不是提高抓取成功率，而是根本不把它们放进候选 —— 否则
+        Decider 会反复选中它们，每次都白烧一次抓取。
+
+        ⚠️ 只挡"结构性抓不到"的，不挡"内容质量差"的。后者该由
+        Decider 自己判断，在这里越权过滤会削弱它的决策空间。
         """
         out: list[tuple[str, str]] = []
         seen: set[str] = set()
@@ -555,6 +574,8 @@ class KnowledgeState:
             if not url or url in seen:
                 continue
             seen.add(url)
+            if not _visitable(url):
+                continue
             title = (getattr(p, "title", "") or "").strip()
             out.append((url, title))
             if len(out) >= limit:
@@ -652,6 +673,47 @@ class KnowledgeState:
 # ============================================================
 #                        内部工具
 # ============================================================
+# 深读注定失败的站点。判据是**结构上取不到正文**，不是"质量差"：
+#   * 正文由 JS 渲染 / 藏在播放器里（短视频、在线影视）
+#   * 登录墙或分页加载（文库类）
+#   * 页面本身就没有正文（聚合列表、搜索结果页）
+# BCZ 实测这几类占了深读失败的绝大多数，且**重试无效**。
+#
+# ⚠️ 宁少勿多：误挡一个能抓的站点，就等于永久剥夺了 Decider 深读它的
+# 机会，而深读本来就是 loop 唯一能"换动作"的手段。所以这里只收
+# 实测反复失败、且失败原因明确是结构性的域名。
+_UNVISITABLE_HOSTS: frozenset[str] = frozenset({
+    "m.douyin.com", "douyin.com", "v.douyin.com",
+    "wk.baidu.com", "wenku.baidu.com",
+    "docin.com", "www.docin.com",
+    "m.qionggedy.cc",
+})
+
+# 路径特征：聚合/搜索/列表页，没有单一正文可抽。
+_UNVISITABLE_PATH_HINTS: tuple[str, ...] = (
+    "/docsearch", "/search?", "/list?",
+)
+
+
+def _visitable(url: str) -> bool:
+    """这个 URL 深读是否有希望取到正文。
+
+    只做**廉价的字符串判断**（微秒级）：候选列表每跳都要构造一次，
+    这里不能引入网络请求或重量级解析。
+    """
+    u = (url or "").strip().lower()
+    if not u:
+        return False
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(u).netloc or "").split(":")[0]
+    except Exception:
+        return True          # 解析不了就放行，不因过滤逻辑本身误伤
+    if host in _UNVISITABLE_HOSTS:
+        return False
+    return all(h not in u for h in _UNVISITABLE_PATH_HINTS)
+
+
 def _content_tokens(s: str) -> set[str]:
     """切出**实词集合**，用于判断两个 query 的检索意图是否真的不同。
 
