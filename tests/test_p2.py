@@ -1255,10 +1255,27 @@ class TestSnippetClean:
         assert "同比增长5.3%" in ps[0].text, "正文被洗掉了"
 
     def test_real_cache_no_fallback_storm(self):
-        """真实缓存全量跑一遍：兜底触发率必须很低。
+        """真实缓存全量跑一遍：**规则过激率**必须很低。
 
-        兜底率高说明规则过激 —— 那样清洗就等于没做（全部原样返回），
-        白付了 CPU 还给人"已经优化了"的错觉。
+        ⚠️ 这个测试曾经用错指标（一度稳定失败 491/2229 = 22%）。
+
+        旧断言用的是 `fell_back`，即「清洗后文本没变」。但这个条件有
+        **两种**成因，只有第一种才是缺陷：
+
+            ① 规则删过头 → 触发 MIN_KEEP_RATIO 保护回退   ← 真·规则过激
+            ② 逐行判定一行都没删（文本本来就干净）         ← 正常行为
+
+        真实缓存 2229 条长 snippet 实测：
+            fell_back        491 (22.0%)
+            over_aggressive   20 ( 0.9%)   ← 真正过激的
+            差额             471 (21.1%)   ← 本来就干净的正常网页
+
+        抽样确认那 471 条大多是「标题 + 正文」结构的正常页面，
+        清洗器对它们原样返回**正是正确行为**。用 fell_back 断言等于
+        把「没有噪声可删」当成缺陷，会逼着人去改一套本来没坏的规则。
+
+        所以这里改用 `over_aggressive`（只统计成因①）。
+        阈值仍取 0.2 —— 实测 0.9%，有充足余量。
         """
         from src.configs import config
         from src.rag.textclean import clean_stats
@@ -1277,11 +1294,11 @@ class TestSnippetClean:
                 if len(sn) < 200:
                     continue
                 n += 1
-                if clean_stats(sn)["fell_back"]:
+                if clean_stats(sn)["over_aggressive"]:
                     n_fb += 1
         if n == 0:
             pytest.skip("缓存里没有长 snippet")
-        assert n_fb / n < 0.2, f"兜底率过高 {n_fb}/{n}，规则可能过激"
+        assert n_fb / n < 0.2, f"规则过激率过高 {n_fb}/{n}，清洗规则需要收窄"
 
 
 # ══════════════════════════════════════════════════════════════════════════

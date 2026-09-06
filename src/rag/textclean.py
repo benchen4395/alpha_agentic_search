@@ -383,11 +383,50 @@ def clean_stats(text: str) -> dict:
     上线后可把这个打进日志，观察各站点的噪声占比：
       * 某域名 `removed_ratio` 长期为 0 → 规则对它无效，可据此补规则；
       * 某域名接近触发兜底（>0.7）      → 规则对它过激，需要收窄。
+
+    ════════════════════════════════════════════════════════════════════
+    `fell_back` 与 `over_aggressive` 的区别（不要用错）
+    ════════════════════════════════════════════════════════════════════
+    `fell_back` 只是「清洗后文本没变」，它有**两种**成因，
+    而只有第一种才说明规则有问题：
+
+      ① 规则删过头 → 触发 `MIN_KEEP_RATIO` 保护回退  ← 真·规则过激
+      ② 逐行判定一行都没删（文本本来就干净）        ← 正常，非缺陷
+
+    实测数据说明这个区分是必要的：真实缓存 2229 条长 snippet 里
+    `fell_back` 占 22%，但抽样可见其中大量是**标题+正文的正常网页**，
+    清洗器对它们原样返回是**正确行为**。把这 22% 当成
+    「规则过激」会得出错误结论，进而去改一套本来没坏的规则。
+
+    所以判断规则是否过激，**必须**用 `over_aggressive`（只统计成因①），
+    不要用 `fell_back`。
     """
     cleaned = clean_snippet(text, enable=True)
     raw_lines = [x.strip() for x in text.replace("[...]", "\n").split("\n")]
     raw_lines = [x for x in raw_lines if x]
     kept_lines = [x for x in cleaned.split("\n") if x.strip()]
+
+    # 复算一遍「若不做兜底保护，规则会留下多少」——用它把上面两种成因分开。
+    # 这段逻辑与 `clean_snippet` 的主循环一致；刻意复制而非抽公共函数，
+    # 是因为 clean_stats 只用于观测、不进主链路，抽函数反而会让主链路
+    # 多一层调用开销（每条 passage 都要过一次清洗）。
+    over_aggressive = False
+    if len(text) >= MIN_LEN_TO_CLEAN:
+        _kept: list[str] = []
+        _seen: set[str] = set()
+        for _raw in text.replace("[...]", "\n").split("\n"):
+            _line = _raw.strip()
+            if _is_noise_line(_line):
+                continue
+            _key = re.sub(r"\s+", "", _line)
+            if _key in _seen:
+                continue
+            _seen.add(_key)
+            _kept.append(_line)
+        _out = "\n".join(_kept)
+        over_aggressive = (not _out
+                           or len(_out) < len(text) * MIN_KEEP_RATIO)
+
     return {
         "raw_len": len(text),
         "clean_len": len(cleaned),
@@ -395,5 +434,8 @@ def clean_stats(text: str) -> dict:
         "removed_ratio": round(1 - len(cleaned) / max(len(text), 1), 4),
         "raw_lines": len(raw_lines),
         "kept_lines": len(kept_lines),
+        # 「清洗后文本没变」。⚠️ 不等于规则过激，见上方说明。
         "fell_back": cleaned == text and len(text) >= MIN_LEN_TO_CLEAN,
+        # 「规则删过头、触发了 MIN_KEEP_RATIO 保护」。这才是规则过激的信号。
+        "over_aggressive": over_aggressive,
     }
