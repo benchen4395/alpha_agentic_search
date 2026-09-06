@@ -233,20 +233,44 @@ ENABLE_AGENT_LOOP: bool = os.getenv(
 # 这个方向：loop 跑满上限不是因为差一跳就能成，而是因为它在**换措辞
 # 重搜同一件事**（实测相邻子查询平均相似度 0.54，63% 的相邻对 >0.5）。
 # 病根是每跳信息增益低，加跳数只会让它多换几次措辞。
-AGENT_LOOP_MAX_HOPS: int = int(os.getenv("AGENT_LOOP_MAX_HOPS", "2"))
+#
+# ⚠️ 该结论有一个当时未被识别的**混淆变量**：LLM 调用预算。
+# 上面这批数据是在 AGENT_LOOP_MAX_LLM_CALLS=8 下测的，而 8 只够 2 跳。
+# 也就是说"第 3、4 跳颗粒无收"未必是跳数本身没价值，而是那几跳的
+# 蒸馏/更新根本没钱执行（详见下方 MAX_LLM_CALLS 的证据链）——
+# 搜了、也决策了，就是没把结果读进知识态，自然产不出 grounded 事实。
+# 预算放开到 11 之后，这张逐跳收益表需要重测才能作数。
+AGENT_LOOP_MAX_HOPS: int = int(os.getenv("AGENT_LOOP_MAX_HOPS", "3"))
 
 # loop 内部的 LLM 调用数上限。
 #
-# 【必须与 MAX_HOPS 同步】
-# 冷启动 planner 1 次 + seed 蒸馏 1 次 + 每跳最多 3 次
-# （决策 / 蒸馏 / 更新）× 2 跳 = 8。
+# 【必须与 MAX_HOPS 同步 —— 公式】
+#     1 (planner) + 1 (seed 蒸馏) + 3 × MAX_HOPS (决策/蒸馏/更新)
+#   MAX_HOPS=2 → 8      MAX_HOPS=3 → 11
 #
-# ⚠️ 这两个上限是**双闸门**，谁先触发谁生效。把 MAX_HOPS 从 3 降到 2
-# 却留着按 3 跳算的 10 次调用额度，跳数闸门就形同虚设 —— loop 会在
-# 跳数用完前继续消耗调用额度（例如反复重规划），改动等于白做。
-# 实测 agentloop 的 LLM/题 是 7.67，正好卡在旧额度附近，说明调用数
-# 才是当时真正生效的那道闸门。
-AGENT_LOOP_MAX_LLM_CALLS: int = int(os.getenv("AGENT_LOOP_MAX_LLM_CALLS", "8"))
+# ⚠️ 这两个上限是**双闸门**，谁先触发谁生效。此前 MAX_HOPS 被调到 3
+# （评测实跑 3 跳）却留着按 2 跳算的 8 次额度，于是调用数闸门在跳数
+# 用完之前就先关上了 —— 而它关闭的方式是**静默的**：
+# `_distill` 的 `can_afford` 返回 False 就直接返回空事实，
+# `_absorb` 把空事实记成 noop，看起来像"模型判断无有效信息"。
+#
+# 【BCZ n=20 实测证据链】
+#   llm 调用数 中位 7 / 最大 9，7/20 题打满 8   ← 预算是紧咬的硬约束
+#   每题 hops=3 但 ops 只有 2 条                ← 第 3 跳的蒸馏/更新从未执行
+#   总 hops=55  vs  总 ops=34                  ← 21 跳(38%)凭空蒸发
+#   ops 里 noop 占 23/34 (68%)                 ← 其中绝大多数是预算耗尽
+#
+# 后果是一条完整的因果链：预算耗尽 → 蒸馏被跳过 → 事实写不回知识态
+# → grounded 只有 20~22% → sufficient/complete 判据不成立 → 撞 max_hops。
+# 表现为"loop 不会自己收敛"，实际是**它没钱把搜到的东西读进去**。
+#
+# 尤其要注意消耗顺序：`_decide` 每跳必调且排在最前，所以预算总是先被
+# "决定下一步搜什么"吃掉，最后没钱做"把搜到的读进来"—— 花了钱做规划，
+# 却省掉了唯一能产生 grounded 事实的那一步，是最差的分配方式。
+#
+# 取 11 以匹配 MAX_HOPS=3 的真实需求。墙钟闸门
+# （AGENT_LOOP_MAX_SECONDS=60）仍然兜底，不会因此失控。
+AGENT_LOOP_MAX_LLM_CALLS: int = int(os.getenv("AGENT_LOOP_MAX_LLM_CALLS", "11"))
 
 # loop 的墙钟上限（秒）。**这是防止延迟事故的关键闸门**：
 # 单次 LLM 超时（LLM_TIMEOUT_SEC=90）只能防"卡死"，防不住
