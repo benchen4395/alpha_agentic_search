@@ -225,26 +225,31 @@ class KnowledgeState:
         判据：主干已被证据支撑，且剩下的槽位已经试过但填不上
         ════════════════════════════════════════════════════════════════
         两个条件同时满足才算充分：
-          ① 至少有一半的槽位（且 ≥1 个）已 grounded —— 保证不是空手收敛；
+          ① 至少有 1 个槽位已 grounded —— 保证不是空手收敛；
           ② 剩下的 open_hop 都已经被检索过 —— 保证不是"还没试就放弃"。
 
         条件②是关键的防退化设计：没有它，loop 会在第 1 跳刚填上一个槽位
         时就自认为够了，退化回 baseline。有了它，"充分"的含义变成
         **"该搜的都搜过了，剩下的搜不出来"**，这才是一个 agent 应有的
         停止条件 —— 停在"无进展"而不是停在"次数用完"。
+
+        ⚠️ 条件①曾经写成"至少一半槽位 grounded"，v8 实测**不可用**：
+        grounded 比例本身只有 22%，"过半"几乎从不成立，新判据形同虚设
+        （max_hops 仍占 85%）。而条件②已经承担了防退化的职责 ——
+        它要求所有剩余槽位都真的搜过了，此时再要求"过半"只是让 loop
+        白烧剩下的跳数，因为那些槽位已经被证明搜不出来。
         """
         if not self.trajectory:
             return False
         if self.complete:
             return True
-        grounded = len(self.grounded_hops)
-        if grounded < 1 or grounded * 2 < len(self.trajectory):
+        if not self.grounded_hops:
             return False
         # 剩余未解决的槽位是否都已经尝试检索过
         return all(self.already_searched(h.question) for h in self.open_hops)
 
     def relevant_to(self, hop: "Hop", fact: str,
-                    *, threshold: float = 0.34) -> bool:
+                    *, threshold: float = 0.15) -> bool:
         """这条蒸馏出的事实，与某个槽位的子问题是否相关。
 
         用途：`agent_loop._update` 判 NOOP 后，要把事实兜底写进某个空
@@ -252,16 +257,36 @@ class KnowledgeState:
         `source="search"`（可信度最高），比留空更糟 —— 那是**用噪声
         污染知识态**。
 
-        判据用 `_intent_coverage(fact, hop.question)`：子问题的实词有
-        多少被这条事实覆盖。方向是"事实是否回应了这个问题"，
-        所以分母必须是问题的实词数。
+        ════════════════════════════════════════════════════════════════
+        判据方向：必须是「事实覆盖了问题多少」，且阈值必须低
+        ════════════════════════════════════════════════════════════════
+        ⚠️ 第一版把阈值定在 0.34，实测**完全不可用** —— 真实数据上
+        覆盖度只有 0.00~0.05，等于这道门谁也过不去：
 
-        阈值 0.34 的取值考虑：蒸馏出的事实通常只含答案本身
-        （"罗伯茨代尔"），不会重述整个问题，所以要求过高的覆盖度会
-        全部误杀；但完全不相关的事实覆盖度通常接近 0（只有停用词重合），
-        1/3 能把两者分开。
+            子问题「蒂姆库克的出生地是哪里」+ 事实「罗伯茨代尔」→ 0.00
+            子问题（71字的化学品描述）      + 事实「…甲氨蝶呤」  → 0.05
+
+        原因是**答案天然不含问题里的词**：检索要找的就是问题里没有的
+        那个新实体，它当然不会重复问题的措辞。用高阈值等于要求
+        「答案必须复述问题」，与检索的目的正好相反。
+
+        v8 实测后果：grounded 比例仅从 17% 升到 22%，noop 仍占 23/33，
+        max_hops 仍占 85% —— 兜底写回形同虚设。
+
+        修正：阈值降到 0.15，且取**双向**覆盖度的较大值。
+          * `_intent_coverage(fact, hop.question)` —— 事实覆盖了问题的
+            主题词（问「库克出生地」，事实里出现「库克」即可）
+          * `_intent_coverage(hop.question, fact)` —— 反向，用于事实很短
+            （只有一个实体名）时，此时分母小、更容易反映真实相关性
+        取 max 而非 min：这道守卫的目的是**挡住明显跑题的**，不是精确
+        排序。跑题事实在两个方向上都接近 0，一个 0.15 的下限足以分开；
+        而任何一个方向达标都说明二者确实谈论同一件事。
         """
-        return _intent_coverage(fact, hop.question) >= threshold
+        if not fact or not hop.question:
+            return False
+        a = _intent_coverage(fact, hop.question)
+        b = _intent_coverage(hop.question, fact)
+        return max(a, b) >= threshold
 
     @property
     def unverified_hops(self) -> list[Hop]:
