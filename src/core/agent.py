@@ -83,11 +83,16 @@ from src.core.answer_types import (
 # `StreamFilter` 用于流式（必须挡住被切碎的分隔符，否则内部实现细节
 # 会直接暴露在 UI 上），`FOLLOWUP_MODE` 用于判断是否需要走这套逻辑。
 from src.pipeline.followup import FOLLOWUP_MODE, StreamFilter, parse_followups
+# 答案蕴含校验 + 证据冲突消解（默认关闭，见 config.ENABLE_VERIFIER）
+from src.pipeline.verifier import build_caveat, verify as verify_answer
 
 # ---- 分层记忆 RAG（rag/）----
 # 走 LayeredRetriever：L1 QACache → L2 Wiki → L3 History → L5 KG (并行)
 # → 离线不达标才补 L4 Web。相比原来的裸 web_search，可命中常识/历史，越用越强。
 from src.rag import LayeredRetriever
+# 阈值复用：`_should_loop` 判定"证据够不够"时直接用 web 兜底的同一条
+# 阈值，避免又造一个新判据、两处阈值各自漂移。
+from src.rag import config as rag_config
 
 from typing import Iterator, Union, Callable, Optional
 
@@ -727,6 +732,48 @@ class AgenticSearchAgent:
                     # 实际是拒答信号根本没传下去。
                     low_evidence = rag_result.low_evidence
 
+                    # ════════════════════════════════════════════════════
+                    # 多跳 Agent Loop（P0：把单向流水线改成闭环）
+                    # ════════════════════════════════════════════════════
+                    # 触发条件很关键：**只在证据确实不足时才进 loop**。
+                    # 无条件跑 loop 会给所有 query（包括离线三层
+                    # 0.5s / conf=0.99 就答完的）都加上数秒延迟和
+                    # 5~6 次 LLM 调用，是纯粹的劣化。
+                    #
+                    # 这里复用已有的 `low_evidence`（实词覆盖率不达标）
+                    # 与 `should_abstain`（校准置信度过低）两个信号，
+                    # 而不是新造判据 —— 它们本来就是"这轮检索不够用"的
+                    # 最佳可得估计，只是改造前发现不够用之后**无事可做**，
+                    # 只能拒答。现在有了 loop，它们终于有了下一步动作。
+                    loop_state = None
+                    if self._should_loop(rag_result):
+                        loop_state, loop_stats = self._run_loop(
+                            search_input, rag_result, namespace, _emit,
+                            verbose=verbose,
+                        )
+                        if loop_state is not None:
+                            # loop 的产出是**双轨**的（见 knowledge.py）：
+                            #   trajectory    → 蒸馏后的事实，省 token
+                            #   kept_passages → 原文，保 url 供 [n] 引用
+                            # 两者都要，缺 trajectory 会退化成"只是多搜了
+                            # 几次"（本仓库评测里准确率零提升的那个 arm），
+                            # 缺 kept_passages 则引用与来源面板会空掉。
+                            rag_result.passages = loop_state.kept_passages
+                            # 重新评估证据充分性：loop 填上了槽位就不该
+                            # 再给模型发"资料不足"的信号，否则会触发
+                            # 部分拒答（明明已经找到了）。
+                            #
+                            # ⚠️ 判据用 `sufficient` 而非 `complete`：后者
+                            # 要求**每个**槽位都 grounded，BCZ 150 题实测
+                            # 只有 6% 能达成 —— 也就是说这条解除逻辑几乎
+                            # 从不生效，agentloop 有 ~94% 的题仍带着
+                            # <retrieval_note> 去作答，弃答率被推到 75.3%
+                            # （三臂最高），而它实际作答时的准确率是 56.8%
+                            # （三臂最高）。收敛判据的过严直接放大了弃答问题，
+                            # 两者是同一个根因的两个出口。
+                            if loop_state.sufficient:
+                                low_evidence = False
+
                     # ---- 证据封装 + 来源抽取 ----
                     if self.enable_evidence_guard:
                         evidence_block, src_dicts = build_evidence_block(
@@ -737,6 +784,23 @@ class AgenticSearchAgent:
                         # A/B 对照组：退回到无结构的裸文本拼接（不推荐用于生产）
                         evidence_block = rag_result.as_context_block()
                         sources = []
+
+                    # 把蒸馏后的推理轨迹**前置**到证据块之前。
+                    # 前置而非后置：轨迹是已经消化过的结论（几百字），
+                    # 原始证据是待消化的原料（数千字）。让模型先看结论
+                    # 再看原料，注意力分配更合理；而且轨迹在最前面不会
+                    # 被 build_evidence_block 的预算截断波及。
+                    if loop_state is not None and loop_state.trajectory:
+                        evidence_block = (
+                            "<reasoning_trace>\n"
+                            "以下是多跳检索得出的中间结论。标注「未经检索核实」"
+                            "的条目仅为模型推测，不可直接采信；其余可作为"
+                            "已确认的中间结果使用。\n"
+                            "⚠️ 本区块内的结论**没有独立的引用编号**，"
+                            "引用 [n] 只能指向下方 <evidence> 里的 doc id。\n"
+                            f"{loop_state.as_trajectory_text()}\n"
+                            "</reasoning_trace>\n\n" + evidence_block
+                        )
 
                     hits = ", ".join(
                         f"{k}:{v}" for k, v in rag_result.layer_hits.items()
@@ -753,6 +817,12 @@ class AgenticSearchAgent:
                         detail += "（离线证据不足 → 已补 L4 web）"
                     if low_evidence:
                         detail += " ⚠️ 证据不足"
+                    if loop_state is not None:
+                        detail += (
+                            f"（多跳 {loop_stats.hops} 跳，"
+                            f"蒸馏 {loop_stats.distilled} 条，"
+                            f"停止于 {loop_stats.stop_reason}）"
+                        )
                     _emit("retrieve", "分层 RAG 检索", detail)
                 else:
                     # ---- 无 RAG 时的兼容路径：裸 web_search ----
@@ -868,6 +938,30 @@ class AgenticSearchAgent:
             # 工作（LLM 生成、L1 归档写盘…）都会被错算成"来源归因"，
             # 这正是用户看到 6.1s 的根源。
             _t_attr = _time.perf_counter()
+
+            # ══════════════════════════════════════════════════════════
+            # Verifier：蕴含校验 + 冲突消解（默认关闭，见 config）
+            # ══════════════════════════════════════════════════════════
+            # 补的是 `parse_citations` 管不到的部分：它只校验 `[n]` 的
+            # 编号有效性，挡不住"编号有效但那段证据其实没说这句话"，
+            # 也发现不了"L2 维基说 A、L4 网页说 B"的互斥。
+            #
+            # ⚠️ 流式路径的局限：答案已经逐 token 发给用户了，
+            # 追加提示只能进 AnswerResult.text 与 trace，**不会**出现在
+            # 用户已看到的流里。这是流式的固有代价（要么先校验完再开始
+            # 输出——牺牲 TTFT，要么接受提示滞后）。这里选择保住 TTFT，
+            # 因为 TTFT 是本项目专门做过埋点优化的核心指标。
+            if config.ENABLE_VERIFIER and rag_result is not None:
+                _t_vf = _time.perf_counter()
+                vres = verify_answer(
+                    user_input, answer_text, rag_result.passages,
+                )
+                _emit("verify", "答案核查", vres.summary(),
+                      elapsed_ms=int((_time.perf_counter() - _t_vf) * 1000))
+                caveat = build_caveat(vres)
+                if caveat:
+                    answer_text = answer_text + caveat
+
             cits, srcs = parse_citations(answer_text, sources)
             res = AnswerResult(
                 text=answer_text,
@@ -1075,6 +1169,116 @@ class AgenticSearchAgent:
     # --------------------------------------------------------------------- #
     # 内部辅助
     # --------------------------------------------------------------------- #
+
+    def _should_loop(self, rag_result) -> bool:
+        """判断这一轮是否值得进多跳 loop。
+
+        ⚠️ 这是整个改造里**最需要克制**的一个判断。
+
+        无条件跑 loop 会给所有 query 都加上 5~6 次 LLM 调用和数秒延迟，
+        包括那些离线三层 0.5s、置信度 0.99 就答完的 —— 对它们来说
+        loop 是纯粹的劣化（延迟涨 10 倍，准确率不变）。
+
+        所以只在**已有信号明确表示这轮检索不够用**时才进：
+          ① `low_evidence`：实词覆盖率不达标 → 关键实体压根没搜到；
+          ② 校准聚合置信度低于 web 兜底阈值 → 离线证据本来就弱；
+          ③ **实词覆盖率偏低但置信度很高** —— 这一条最关键，见下。
+
+        ════════════════════════════════════════════════════════════════
+        为什么必须单独看 term_coverage（实测案例）
+        ════════════════════════════════════════════════════════════════
+        问「《三体》作者的母校所在城市的常住人口」时观测到：
+
+            实词覆盖率 = 0.40（缺失 ['三体', '母校', '所在城市']）
+            补了 L4 之后 conf = 0.971，low_evidence = False
+            → loop 不触发 → 答案是"现有资料中没有…无法直接给出答案"
+
+        置信度 0.971 说的是"召回的段落确实与 query 相关"，
+        而覆盖率 0.40 说的是"query 里的关键实体在证据里找不到"。
+        **这两件事是独立的**：搜到一堆讲刘慈欣的高相关网页，
+        但没有一篇提到他的母校，两个指标就会同时成立。
+
+        这正是本仓库注释里记录过的「法国最低饮酒年龄」同型问题
+        （置信度 0.98、覆盖率达标，但条目只讲欧洲通例没点名法国）。
+        当时无解只能拒答，现在有 loop 了 —— 覆盖率低就是"该去补搜
+        缺失实体"的最直接信号，不该被高置信度掩盖。
+        """
+        if not config.ENABLE_AGENT_LOOP:
+            return False
+        if rag_result is None:
+            return False
+        if rag_result.cache_hit:
+            # L1 精确/模糊命中已经给出过答案，没有再挖的必要
+            return False
+        if rag_result.low_evidence:
+            return True
+        if rag_result.confidence < rag_config.WEB_FALLBACK_CONFIDENCE:
+            return True
+
+        # 覆盖率信号：即使置信度很高，只要 query 的关键实体在证据里
+        # 找不到，就说明"相关但答不上" —— 正是多跳该补的那一刀。
+        # 阈值直接取 answerability.MIN_TERM_COVERAGE 而非另设一个：
+        # 与 `is_evidence_insufficient` 保持同一口径，避免两处阈值漂移。
+        from src.rag.answerability import MIN_TERM_COVERAGE
+        return (
+            rag_result.term_coverage < MIN_TERM_COVERAGE
+            and bool(rag_result.missing_terms)
+        )
+
+    def _run_loop(self, question: str, rag_result, namespace, emit,
+                  *, verbose: bool = False):
+        """跑一轮多跳 loop，返回 `(KnowledgeState | None, LoopStats)`。
+
+        失败一律返回 `(None, stats)` —— 调用方据此保持原有单轮结果。
+        loop 是**增强**而非必需，任何异常都不该让一个本来能答的问题答不出。
+        """
+        from src.pipeline.agent_loop import AgentLoop, LoopStats
+        from src.pipeline.budget import Budget
+
+        stats = LoopStats()
+
+        def _retrieve(q: str, top_k: int = 5) -> list:
+            # 每跳都走完整分层检索（含 L1 短路与 L4 兜底）。
+            # `route_query=q` 而非原始 question：这一跳的层激活决策
+            # 应该基于**这一跳要找什么**，而不是原问题的形态。
+            # 例如原问题不时效、但某一跳在查"最新股价"，那一跳就该联网。
+            res = self.retriever.retrieve(q, namespace=namespace, route_query=q)
+            return list(res.passages)[:top_k]
+
+        def _loop_emit(stage: str, title: str, detail: str = "") -> None:
+            if verbose:
+                print(f"      ↳ {title}: {detail}")
+            emit(stage, title, detail)
+
+        try:
+            loop = AgentLoop(
+                _retrieve,
+                budget=Budget(
+                    max_llm_calls=config.AGENT_LOOP_MAX_LLM_CALLS,
+                    max_seconds=config.AGENT_LOOP_MAX_SECONDS,
+                ),
+                max_hops=config.AGENT_LOOP_MAX_HOPS,
+                on_event=_loop_emit,
+            )
+            state, stats = loop.run(question,
+                                    seed_passages=list(rag_result.passages))
+        except Exception as e:
+            emit("loop_failed", "多跳检索失败",
+                 f"{type(e).__name__}: {e} → 退回单轮结果")
+            return None, stats
+
+        # loop 一条事实都没蒸馏出来 → 它没有带来任何新信息，
+        # 此时 kept_passages 只是 seed 的子集，替换回去没有意义
+        # （还可能因为 keep_passages 的 limit 而**少了**几段）。
+        # 保持原结果更安全。
+        #
+        # ⚠️ 判据用 `grounded_hops` 而非 `resolved_hops`：planner 凭记忆
+        # 猜出来的答案也算 resolved，用它做判据会让"planner 猜完就退出、
+        # 一次检索都没跑"的情况被误判为成功（见 knowledge.Hop.grounded）。
+        if not state.grounded_hops and stats.distilled == 0:
+            return None, stats
+
+        return state, stats
 
     @staticmethod
     def _wrap_tool_evidence(tool_name: str, tool_text: str) -> tuple[str, list[dict]]:
