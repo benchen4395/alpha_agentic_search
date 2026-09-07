@@ -558,6 +558,15 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=15, help="每个数据集取几题")
     ap.add_argument("--levels", default="1,2,3", help="GAIA level 过滤")
     ap.add_argument("--seed", type=int, default=42)
+    # ⚠️ `--seed` 只控**抽题**（random.Random(seed).shuffle），
+    # 管不了 LLM 的采样随机性。同 seed 重跑会拿到同一批题、
+    # 但**不是**同一批答案。v14/v15 就是这样：60/60 题完全重叠，
+    # agentloop 却从 22% 跑到 30%。要量化那部分抖动请用 --repeat。
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="同一批题、同一份代码重复跑几轮（默认 1）。"
+                         "≥3 时可用 evals/variance_report.py 算标准差与 MDE。"
+                         "这是判断「某个改动到底有没有效果」的前提："
+                         "不知道噪声有多大，就无法判断差值是不是信号。")
     ap.add_argument("--out", default="evals/out/eval_result.json")
     ap.add_argument("--llm-timeout", type=float, default=LLM_TIMEOUT,
                     help="单次 LLM 调用墙钟上限（秒）")
@@ -647,21 +656,75 @@ def main() -> int:
     rows: list[dict] = []
 
     # ════════════════════════════════════════════════════════════════════
-    # 连续失败熔断
+    # 重复轮次（--repeat）：把「运行间方差」变成可测量的量
     # ════════════════════════════════════════════════════════════════════
-    # ⚠️ 这是被一次真实事故逼出来的：LLM 账户余额耗尽（402），
-    # 从第 4 题起 441/450 次调用全部失败，可评测**照跑了 2 小时**、
-    # 写出 138KB 结果文件、报表打印「三臂各 1%」—— 没有任何一处
-    # 提示 98% 的调用失败了。差一点就把这个数字当成
-    # 「BrowseComp-zh 上 loop 无效」的结论。
+    # 为什么需要它：v14 与 v15 的 60 道题**完全重叠**（同 --seed 抽同一批），
+    # 且 agentloop 的代码一行没改，可严格准确率从 22% 跑到了 30%：
+    #     baseline   错→对 4  对→错 4   净 0
+    #     agentloop  错→对 7  对→错 2   净 +5   ← 全在同一方向
+    # 抽样核对确认是 LLM 采样随机性，而非检索差异
+    # （cov_final 完全相同，答案却从「无法确定」变成了具体答案）。
     #
-    # 【为什么必须熔断而不是只在末尾告警】
-    # 末尾告警救不回已经烧掉的 2 小时墙钟；而 402/401/配额类错误
-    # 是**不会自愈**的（与网络抖动不同），继续跑纯属浪费。
+    # 后果很严重：我们一直在追逐 2~4 个百分点的臂间差异，而单轮
+    # n=60 的运行间抖动就有这个量级。**噪声一直在替我们下结论。**
+    # 这也解释了这轮反复出现的「假设成立但结论相反」——不是每次都
+    # 想错了，是信噪比不够。
     #
-    # 【为什么阈值取"连续"而非"累计"】
-    # 网络抖动是零散的，基建故障是连续的。用连续计数才能把两者分开：
-    # 一次成功就清零，因此只有真正持续性的故障才会触发。
+    # ⚠️ 为什么不能靠「固定 temperature/seed」解决（已实测排除）：
+    #     真实评测形态的 prompt（证据充分、答案唯一）：
+    #         temp=0.7 → 6 次全同    temp=0.0 → 6 次全同
+    #     答案欠定的 prompt（列举题，顺序自由）：
+    #         temp=0.7 → 3 种        temp=0.0 → 2 种
+    #         temp=0.0 + seed=42 → 仍 2 种
+    # 也就是说抖动**不由 temperature 主导**，而取决于「答案是否被证据
+    # 唯一确定」。远端服务不返回 system_fingerprint，batching / 浮点
+    # 归约顺序不可控，客户端无法消除。而 BCZ 恰恰大量是欠定的难题
+    # —— 抖动最大的地方正是我们最想测的地方。
+    #
+    # 所以策略不是「消除方差」（做不到），而是**测量方差**：
+    # 同配置重复 N 轮，用轮间标准差算最小可检测差异(MDE)，
+    # 低于 MDE 的差值一律不解读。
+    for rep in range(1, args.repeat + 1):
+        if args.repeat > 1:
+            print(f"\n\n{'#'*88}")
+            print(f"# 第 {rep}/{args.repeat} 轮（同一批题、同一份代码，"
+                  f"差异全部来自运行间随机性）")
+            print(f"{'#'*88}")
+        # 熔断必须能中断**整个**重复循环：余额/鉴权类故障不会自愈，
+        # 让剩余轮次继续跑只是烧墙钟，还会产出一批 ok=False 的假数据
+        # 污染方差统计（方差会被故障撑大，看起来像"噪声很大"）。
+        if _run_one_pass(cases, arm_names, r, rows, rep, args) == 2:
+            print(f"\n🛑 第 {rep} 轮熔断，放弃剩余 {args.repeat - rep} 轮。")
+            return 2
+
+    outp = Path(args.out)
+    outp.parent.mkdir(parents=True, exist_ok=True)
+    outp.write_text(json.dumps(rows, ensure_ascii=False, indent=1))
+    if args.repeat > 1:
+        _variance_report(rows, arm_names, args.repeat)
+    _report(rows, arm_names)
+    print(f"\n明细已存 {outp}")
+    return 0
+
+
+def _run_one_pass(cases, arm_names, r, rows: list[dict], rep: int,
+                  args) -> int:
+    """跑完一轮全部题目×全部臂，结果 append 进 `rows`（带 `rep` 标记）。
+
+    从 main() 里抽出来只为支持 `--repeat`；逻辑与原先逐题循环完全一致。
+    每行多带一个 `rep` 字段，方差统计据此分组。
+
+    ⚠️ 落盘与报表**不在这里做**，统一由 main() 在所有轮次跑完后做一次。
+    早先这里也写一遍 `args.out` + `_report()`，多轮时会让第 1 轮结束就
+    打印一张"最终报表"——那张表只含部分轮次，却长得跟真报表一模一样，
+    极易被当成结论读走。唯一例外是熔断路径：那时后面不会再有人落盘，
+    必须自己写一次以便排查。
+
+    Returns:
+        0 正常跑完；2 触发熔断（调用方应立即停止后续轮次）。
+    """
+    # 连续失败熔断的计数器是**每轮独立**的：跨轮累计会让第 2 轮继承
+    # 第 1 轮末尾的零星失败，可能在健康的轮次里误触熔断。
     consec_fail = 0
     FAIL_FAST_N = int(os.getenv("EVAL_FAIL_FAST_N", "12"))
 
@@ -678,7 +741,7 @@ def main() -> int:
                 kind = "⏱ 超时" if isinstance(e, TimeoutError) else "💥"
                 print(f"  {a:<9} {kind} {type(e).__name__}: {str(e)[:60]}")
                 rows.append({"cid": c.cid, "src": c.source, "level": c.level,
-                             "arm": a, "ok": False, "ms": 0.0,
+                             "arm": a, "rep": rep, "ok": False, "ms": 0.0,
                              "timeout": isinstance(e, TimeoutError),
                              "err": str(e)[:200]})
                 consec_fail += 1
@@ -718,7 +781,7 @@ def main() -> int:
             ok = ok_strict          # 主口径用严格
             short = extract_final_answer(text or "")
             rows.append({"cid": c.cid, "src": c.source, "level": c.level,
-                         "arm": a, "ok": ok,
+                         "arm": a, "rep": rep, "ok": ok,
                          "ok_loose": ok_loose, "ok_strict": ok_strict,
                          "final_answer": short,
                          "ms": dt, "blank": blank,
@@ -758,12 +821,226 @@ def main() -> int:
                 print(f"      深读 {len(meta['visits'])} 次: "
                       f"{'; '.join(meta['visits'][:3])}")
 
-    outp = Path(args.out)
-    outp.parent.mkdir(parents=True, exist_ok=True)
-    outp.write_text(json.dumps(rows, ensure_ascii=False, indent=1))
-    _report(rows, arm_names)
-    print(f"\n明细已存 {outp}")
     return 0
+
+
+def _is_abstain(x: dict) -> bool:
+    """这一行算不算"弃答"（没给出答案，而非给错答案）。
+
+    ⚠️ 弃答必须与"答错"分开统计。v14/v15 上 agentloop 弃答率 40~47%，
+    把它并入答错会得到"loop 更差"，并入答对会得到"loop 更好"，
+    两个结论都不成立 —— 它是第三种结果。
+    """
+    if x.get("blank") or x.get("err"):
+        return True
+    s = (x.get("final_answer") or "").strip()
+    if not s:
+        # 抽不到 `Answer:` 行时退回全文，只认明确的拒答措辞
+        s = (x.get("answer") or "")[-200:]
+    return any(k in s for k in ("无法确定", "无法回答", "不确定", "无法得出",
+                                "未能确定", "无法从证据"))
+
+
+def _variance_report(rows: list[dict], arm_names: list[str],
+                     repeat: int) -> None:
+    """轮间方差 + 最小可检测差异(MDE)。
+
+    ════════════════════════════════════════════════════════════════════
+    这张表存在的理由：在它出现之前，我们一直在用一把没刻度的尺子
+    ════════════════════════════════════════════════════════════════════
+    v14 与 v15 抽到的 60 道题**完全重叠**（同 --seed），agentloop 的代码
+    一行没改，严格准确率却从 22% 跑到 30%。逐题核对确认是 LLM 采样随机性
+    （cov_final 完全相同，答案却从「无法确定」变成了具体答案）。
+
+    而我们这些天追逐的臂间差异只有 2~4 个百分点 —— **比噪声还小**。
+    这解释了这轮反复出现的「假设成立但结论相反」：不是每次都想错了，
+    是信噪比不够，噪声在替我们下结论。
+
+    ⚠️ 两个 MDE 口径必须分开看，混用会得出相反的建议：
+
+      ① **非配对**（跨运行比点估计）。历史上大多数"提升了 X%"都属这类：
+         v14 的数字 vs v15 的数字。此时题目难度、服务端状态全都不同，
+         方差最大，MDE 也最大。
+      ② **配对**（同一轮内 A 臂 vs B 臂）。同题、同时刻、同服务端状态，
+         共同的难度成分被抵消，MDE 显著更小。
+         `notrace` 那个结论之所以还站得住，正因为它是配对的。
+
+    结论：**跨运行的点估计对比基本没有分辨力，臂间比较必须放在同一轮内做。**
+    """
+    print(f"\n\n{'='*88}")
+    print(f"轮间方差与最小可检测差异（{repeat} 轮，同题同码）")
+    print(f"{'='*88}")
+
+    reps = sorted({x.get("rep", 1) for x in rows})
+
+    def _acc(a: str, rep: int) -> float | None:
+        sel = [x for x in rows if x["arm"] == a and x.get("rep", 1) == rep]
+        if not sel:
+            return None
+        ok = sum(1 for x in sel
+                 if x.get("ok_strict", x.get("ok", False)))
+        return ok / len(sel) * 100
+
+    def _abst(a: str, rep: int) -> float | None:
+        sel = [x for x in rows if x["arm"] == a and x.get("rep", 1) == rep]
+        if not sel:
+            return None
+        return sum(1 for x in sel if _is_abstain(x)) / len(sel) * 100
+
+    # ── ① 每臂逐轮准确率 ─────────────────────────────────────────────
+    hdr = "".join(f"{f'第{rp}轮':>9}" for rp in reps)
+    print(f"\n【严格准确率】\n{'arm':<20}{hdr}{'均值':>9}{'标准差':>9}"
+          f"{'极差':>9}")
+    sd_by_arm: dict[str, float] = {}
+    for a in arm_names:
+        vals = [v for rp in reps if (v := _acc(a, rp)) is not None]
+        if not vals:
+            continue
+        cells = "".join(f"{v:>8.1f}%" for v in vals)
+        mu = statistics.mean(vals)
+        sd = statistics.stdev(vals) if len(vals) >= 2 else float("nan")
+        sd_by_arm[a] = sd
+        print(f"{a:<20}{cells}{mu:>8.1f}%{sd:>8.1f}%"
+              f"{max(vals)-min(vals):>8.1f}%")
+
+    print(f"\n【弃答率】\n{'arm':<20}{hdr}{'均值':>9}{'标准差':>9}")
+    for a in arm_names:
+        vals = [v for rp in reps if (v := _abst(a, rp)) is not None]
+        if not vals:
+            continue
+        cells = "".join(f"{v:>8.1f}%" for v in vals)
+        sd = statistics.stdev(vals) if len(vals) >= 2 else float("nan")
+        print(f"{a:<20}{cells}{statistics.mean(vals):>8.1f}%{sd:>8.1f}%")
+
+    if repeat < 2:
+        return
+
+    # ── ② 非配对 MDE ────────────────────────────────────────────────
+    # (z_{α/2}=1.96) + (z_{power=0.8}=0.84) = 2.80，两独立样本各 n 轮：
+    #     MDE = 2.80 · sd · √(2/n)
+    # n=1 即"各跑一轮直接比点估计"，这是历史上绝大多数对比的实际做法。
+    Z = 2.80
+    valid_sd = [s for s in sd_by_arm.values() if s == s]     # 剔除 nan
+    if not valid_sd:
+        return
+    sd_pool = statistics.mean(valid_sd)
+    print(f"\n{'-'*88}")
+    print(f"① 非配对（跨运行比点估计）：合并轮间标准差 σ = {sd_pool:.1f}pp")
+    print(f"{'每臂轮数 n':>12}{'MDE (80% power, α=.05)':>28}")
+    for n in (1, 2, 3, 5, 10):
+        print(f"{n:>12}{Z * sd_pool * (2 / n) ** 0.5:>26.1f}pp")
+    print(f"   → 各跑一轮时，只有 ≥{Z*sd_pool*2**0.5:.1f}pp 的差距才有分辨力。")
+    print("   ⚠️ 我们追的是 2~4pp。也就是说**单轮跨运行对比基本读不出信号**，"
+          "\n      包括我此前给出的所有「提升了 X%」。")
+
+    # ── ③ 配对 MDE（同一轮内臂间差）──────────────────────────────────
+    # 同题、同时刻，题目难度这个最大的方差来源被抵消。
+    #
+    # ⚠️ 这里**不预设**"配对一定更灵敏"。初版我把这句话写死在 print 里，
+    # 结果拿 v14/v15 实测时打出配对 19.8pp > 非配对 14.0pp —— 断言当场
+    # 被自己的数据推翻。配对只在两臂**跨轮同向波动**（正相关）时才降方差；
+    # 若某一臂单独跳变（v14→v15 恰是 agentloop 独自 +8.3pp），
+    # 差值的方差反而被放大。所以哪个更小必须**算出来再说**。
+    if len(arm_names) >= 2:
+        print(f"\n{'-'*88}")
+        print("② 配对（同一轮内 A vs B，用轮间差值的标准差）")
+        print(f"{'对比':<34}{'逐轮差值':>26}{'均值':>9}{'标准差':>9}"
+              f"{'MDE(n=1)':>11}")
+        base = "baseline" if "baseline" in arm_names else arm_names[0]
+        paired_mdes: list[float] = []
+        for a in arm_names:
+            if a == base:
+                continue
+            ds = [va - vb for rp in reps
+                  if (va := _acc(a, rp)) is not None
+                  and (vb := _acc(base, rp)) is not None]
+            if len(ds) < 2:
+                continue
+            sd_d = statistics.stdev(ds)
+            paired_mdes.append(Z * sd_d)
+            cells = " ".join(f"{d:+.1f}" for d in ds)
+            print(f"{f'{a} − {base}':<34}{cells:>26}"
+                  f"{statistics.mean(ds):>+8.1f}%{sd_d:>8.1f}%"
+                  f"{Z*sd_d:>10.1f}pp")
+        if paired_mdes:
+            pm, um = statistics.mean(paired_mdes), Z * sd_pool * 2 ** 0.5
+            if pm < um:
+                print(f"   → 配对 MDE ({pm:.1f}pp) < 非配对 ({um:.1f}pp)："
+                      "两臂跨轮同向波动，配对抵消了共同噪声。")
+            else:
+                print(f"   ⚠️ 配对 MDE ({pm:.1f}pp) **反而大于**非配对 "
+                      f"({um:.1f}pp)。")
+                print("      说明两臂的轮间波动不同向（某一臂单独跳变），"
+                      "配对没能抵消噪声。")
+                print("      此时轮间差值这条路走不通，"
+                      "请看下面 ③ 的题内配对（McNemar）。")
+
+    # ── ④ 题内配对（McNemar）——真正该用的口径 ────────────────────────
+    # 上面两条都是拿"整轮准确率"当一个观测点，n 就等于轮数，
+    # repeat=3 时自由度只有 2，MDE 必然大到没有实用价值。
+    #
+    # 真正有分辨力的是**逐题配对**：同一轮内同一道题，A 对 B 错记一次
+    # "赢"，A 错 B 对记一次"输"，只有不一致的题才携带信息。
+    # 样本量从"轮数"变成"不一致的题数"，power 高出一两个数量级。
+    # 这也是为什么 `notrace` 那个结论还站得住 —— 它是题内配对的。
+    if len(arm_names) >= 2:
+        base = "baseline" if "baseline" in arm_names else arm_names[0]
+        print(f"\n{'-'*88}")
+        print("③ 题内配对 McNemar（同轮同题逐题翻转）—— 分辨力最高的口径")
+        print(f"{'对比':<30}{'赢':>6}{'输':>6}{'净':>6}{'不一致n':>9}"
+              f"{'双尾 p':>10}{'MDE':>9}")
+        for a in arm_names:
+            if a == base:
+                continue
+            win = lose = 0
+            for rp in reps:
+                idx = {(x["cid"], x["arm"]): x for x in rows
+                       if x.get("rep", 1) == rp}
+                for cid, arm in list(idx):
+                    if arm != a:
+                        continue
+                    xb = idx.get((cid, base))
+                    if xb is None:
+                        continue
+                    oa = idx[(cid, a)].get("ok_strict",
+                                           idx[(cid, a)].get("ok", False))
+                    ob = xb.get("ok_strict", xb.get("ok", False))
+                    if oa and not ob:
+                        win += 1
+                    elif ob and not oa:
+                        lose += 1
+            nd = win + lose
+            if nd == 0:
+                print(f"{f'{a} − {base}':<30}{'—— 两臂逐题完全一致 ——':>46}")
+                continue
+            # 精确二项检验（p=0.5），双尾。样本小时正态近似不可靠。
+            from math import comb
+            k = min(win, lose)
+            p = min(1.0, 2 * sum(comb(nd, i) for i in range(k + 1))
+                    / 2 ** nd)
+            # 配对 MDE：需要多少净差才显著。σ_净 ≈ √nd（p=0.5 下的
+            # 二项标准差 √(nd·.25)·2），换算成百分点要除以总题数。
+            ntot = len({x["cid"] for x in rows}) * len(reps) or 1
+            mde = Z * (nd ** 0.5) / 2 / ntot * 100
+            flag = "✅" if p < 0.05 else "读不出"
+            print(f"{f'{a} − {base}':<30}{win:>6}{lose:>6}{win-lose:>+6}"
+                  f"{nd:>9}{p:>10.3f}{mde:>8.1f}pp  {flag}")
+        print("   → 这是唯一能在几十题量级上读出 2~4pp 的口径。"
+              "臂间比较**只应**用这一行下结论。")
+
+    # ── ⑤ σ 本身的不确定性 ──────────────────────────────────────────
+    # ⚠️ 这一条不能省。repeat=3 时 σ 的自由度只有 2，它自己的 95% 区间
+    # 大约是 [0.52σ, 6.3σ] —— 也就是说"噪声有多大"这件事本身也很不确定。
+    # 不写出来的话，很容易把 3 轮估出的 σ 当成一个精确常数去卡阈值。
+    ci = {2: (0.45, 31.9), 3: (0.52, 6.29), 5: (0.60, 2.87),
+          10: (0.69, 1.83)}.get(repeat)
+    if ci:
+        print(f"\n{'-'*88}")
+        print(f"④ σ 自身的 95% 区间（{repeat} 轮，df={repeat-1}）："
+              f"[{sd_pool*ci[0]:.1f}, {sd_pool*ci[1]:.1f}]pp")
+        if repeat < 5:
+            print("   ⚠️ 区间极宽 → 这个 σ 只能用来判"
+                  "「差值是否远小于噪声」，不能用来精细卡阈值。")
 
 
 def _report(rows: list[dict], arm_names: list[str]) -> None:
@@ -995,15 +1272,28 @@ def _report(rows: list[dict], arm_names: list[str]) -> None:
     base = [x for x in rows if x["arm"] == "baseline"]
     if base and len(arm_names) > 1:
         print(f"\n{'='*88}\n相对 baseline 的逐题变化（谁修好了、谁弄坏了）\n{'='*88}")
-        bmap = {x["cid"]: x["ok"] for x in base}
+        # ⚠️ key 必须带 rep，不能只用 cid。
+        # `--repeat>1` 时同一 cid 会出现多轮，只用 cid 做 key 会让后一轮
+        # **静默覆盖**前一轮的 baseline 结果，于是第 1 轮的 agentloop
+        # 被拿去和第 2 轮的 baseline 比 —— 跨轮比较，正是这套工具要防的事。
+        # 实测症状：3 题 2 轮时打出「弄坏 2 ['BCZ-280','BCZ-280']」，
+        # 同一题重复出现却看不出是两轮，很容易被读成两道题都坏了。
+        bmap = {(x.get("rep", 1), x["cid"]): x["ok"] for x in base}
+        nrep = len({x.get("rep", 1) for x in rows})
         for a in arm_names:
             if a == "baseline":
                 continue
             sel = [x for x in rows if x["arm"] == a]
-            fixed = [x["cid"] for x in sel if x["ok"] and not bmap.get(x["cid"])]
-            broke = [x["cid"] for x in sel if not x["ok"] and bmap.get(x["cid"])]
+            fixed = [x["cid"] for x in sel
+                     if x["ok"] and not bmap.get((x.get("rep", 1), x["cid"]))]
+            broke = [x["cid"] for x in sel
+                     if not x["ok"] and bmap.get((x.get("rep", 1), x["cid"]))]
             print(f"{a:<10} 修好 {len(fixed)} {fixed[:6]}  "
                   f"弄坏 {len(broke)} {broke[:6]}")
+        if nrep > 1:
+            print(f"   ⚠️ 共 {nrep} 轮，同一 cid 可能重复出现（每轮各算一次）。"
+                  "\n      这里是**逐轮配对**后再汇总的计数，不是去重后的题数。"
+                  "\n      判断某个改动是否真有效，请看上面方差表里的 McNemar 那行。")
 
 
 if __name__ == "__main__":
