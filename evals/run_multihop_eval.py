@@ -455,8 +455,99 @@ def arm_agentloop(r: LayeredRetriever, q: str) -> tuple[str, dict]:
     }
 
 
+def arm_agentloop_notrace(r: LayeredRetriever, q: str) -> tuple[str, dict]:
+    """与 `agentloop` **完全相同**，只去掉 `<reasoning_trace>` 前置块。
+
+    ════════════════════════════════════════════════════════════════════
+    这个 arm 存在的唯一目的：定位 47% 弃答率的归因
+    ════════════════════════════════════════════════════════════════════
+    v14（BCZ 150 三臂）测出一个反直觉的结果：agentloop 拿到了**更好**的
+    证据（cov_final 0.414 vs baseline 0.378），**却更不敢作答**：
+
+        弃答率   baseline 25%  →  agentloop 47%
+        其中     空答案 9 + 显式「无法确定」62（baseline 是 12 + 25）
+
+    也就是说多跳的增益全被弃答吃掉了 —— 这才是 loop 不涨分的真正瓶颈，
+    而此前四次「让 loop 多产出事实」的尝试全都修错了地方。
+
+    排查过程排除了另外两个候选（都是实测证伪，不是推测）：
+
+      ① **不是证据被换坏了**。按「loop 是否替换了证据」分层后，
+         两层的弃答差几乎一样：
+             证据被替换 (n=37)  AL 46% vs BL 22%
+             证据=种子兜底(n=111) AL 47% vs BL 25%
+         证据相同的那 111 题上差距依然是 +22pp —— 与证据无关。
+         7 个「baseline 答对、agentloop 弃答」的纯损失样本
+         (BCZ-001/133/237/269/185/107/275) **全部**是证据完全相同。
+
+      ② **不是 trajectory 里的 UNKNOWN 行**。隔离实验（证据固定，
+         只切换是否渲染 `<a2>unkown</a2>`）n=6：有 2/6、去掉 2/6，
+         零差异。此前我以为「模型看到未解出的槽位就认怂」，实测不成立。
+
+    排除后只剩下一个变量：`<reasoning_trace>` 块本身。它是 agentloop 与
+    其余三臂在**作答环节**唯一的差异（见 `arm_agentloop` 与
+    docstring 里那句"作答环节刻意复用 `_answer()`，与其余三臂完全一致"
+    —— 这句话其实已经被那个前置块破坏了）。单题 n=10 的隔离实验测到
+    4/10 vs 3/10，方向一致但样本太小，无法据此下结论。
+
+    所以需要这个 arm：与 agentloop **同一套** loop、同一份证据、
+    同一个 summary prompt，只差那个前置块。它和 agentloop 的差值就是
+    该块的因果效应，不掺任何其他变量。
+
+    ⚠️ 注意它**不是**一个候选方案。即使证实前置块有害，也不能简单删掉
+    —— 那个块承担着"标注哪些结论未经核实"的防幻觉职责
+    （见 `KnowledgeState.as_trajectory_text`）。证实之后要改的是块的
+    **措辞**，而不是把它整个拿掉。
+    """
+    from src.pipeline.agent_loop import AgentLoop
+    from src.pipeline.budget import Budget
+
+    def _retrieve(sub_q: str, top_k: int = 5):
+        return list(r.retrieve(sub_q, route_query=sub_q).passages)[:top_k]
+
+    res = r.retrieve(q)
+    loop = AgentLoop(
+        _retrieve,
+        budget=Budget(max_llm_calls=config.AGENT_LOOP_MAX_LLM_CALLS,
+                      max_seconds=LOOP_MAX_SECONDS),
+        max_hops=config.AGENT_LOOP_MAX_HOPS,
+    )
+    try:
+        state, stats = loop.run(q, seed_passages=list(res.passages))
+    except Exception as e:
+        print(f"      [notrace] 失败，降级为 baseline: {type(e).__name__}: "
+              f"{str(e)[:60]}")
+        return _answer(res.passages, q), {
+            "hops": 1, "llm_calls": 1, "cov": res.term_coverage, "subs": [],
+            "hop_facts": [], "cov_final": _final_coverage(q, res.passages),
+        }
+
+    # ⚠️ 与 arm_agentloop 的唯一差异就在这里：不拼 <reasoning_trace>。
+    passages = state.kept_passages or list(res.passages)
+    block, _ = build_evidence_block(passages)
+    text = _answer_with_block(block, q)
+
+    return text, {
+        "hops": stats.hops + 1,
+        "llm_calls": stats.llm_calls + 1,
+        "cov": res.term_coverage,
+        "cov_final": _final_coverage(q, passages),
+        "subs": stats.sub_queries,
+        "hop_facts": [
+            {"n": i, "question": h.question, "answer": h.answer,
+             "grounded": h.grounded, "source": h.source}
+            for i, h in enumerate(state.trajectory, 1)
+        ],
+        "stop_reason": stats.stop_reason,
+        "ops": stats.ops,
+        "actions": stats.actions,
+        "visits": [],
+    }
+
+
 ARMS = {"baseline": arm_baseline, "suggest1": arm_suggest1,
-        "suggest3": arm_suggest3, "agentloop": arm_agentloop}
+        "suggest3": arm_suggest3, "agentloop": arm_agentloop,
+        "agentloop_notrace": arm_agentloop_notrace}
 
 
 def main() -> int:
