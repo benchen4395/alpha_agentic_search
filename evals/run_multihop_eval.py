@@ -873,8 +873,30 @@ def _variance_report(rows: list[dict], arm_names: list[str],
 
     reps = sorted({x.get("rep", 1) for x in rows})
 
+    # ⚠️⚠️ 调用失败（err）必须**从分母里剔除**，否则算出来的不是
+    # 「采样噪声」而是「基建故障的方差」，而这两者的处置方式完全相反：
+    # 前者要靠加大样本量，后者要去修网络/配额。
+    #
+    # 这是被 v16 实测抓到的真实事故。28/360 次失败**严重偏斜**在轮次间
+    # （rep1=0、rep2=4、rep3=24，502/连接错误随时间恶化），
+    # 失败被记成 ok=False 后：
+    #     含失败：BL 20.0/20.0/18.3  σ=1.0pp   ← 看起来噪声极小
+    #     剔失败：BL 22.5/22.5/25.0  σ=1.4pp
+    #             AL 17.5/27.5/27.5  σ=5.8pp   ← 真实噪声大 6 倍
+    # 也就是说故障**压低**了 σ：它给两臂同时叠了一层单调下滑的负偏移，
+    # 反而把真实抖动抹平了，于是 MDE 被算成 3.8pp（虚低），
+    # 会让我们把噪声当成信号 —— 正是这套工具存在的目的的反面。
+    #
+    # 弃答率上同样被骗：含失败 σ=8.6/9.2pp 且"逐轮单调上升"，
+    # 看起来像某种系统性漂移；剔失败后 σ=3.9/4.0pp 且不再单调
+    # （13.3/21.1/16.0），那个"趋势"整个是故障画出来的。
+    def _ok_rows(a: str, rep: int) -> list[dict]:
+        return [x for x in rows
+                if x["arm"] == a and x.get("rep", 1) == rep
+                and not x.get("err")]
+
     def _acc(a: str, rep: int) -> float | None:
-        sel = [x for x in rows if x["arm"] == a and x.get("rep", 1) == rep]
+        sel = _ok_rows(a, rep)
         if not sel:
             return None
         ok = sum(1 for x in sel
@@ -882,10 +904,30 @@ def _variance_report(rows: list[dict], arm_names: list[str],
         return ok / len(sel) * 100
 
     def _abst(a: str, rep: int) -> float | None:
-        sel = [x for x in rows if x["arm"] == a and x.get("rep", 1) == rep]
+        sel = _ok_rows(a, rep)
         if not sel:
             return None
         return sum(1 for x in sel if _is_abstain(x)) / len(sel) * 100
+
+    # ── ⓿ 失败偏斜体检：必须在任何数字之前 ───────────────────────────
+    # 失败若在轮次间分布不均，各轮的**分母就不同**，逐轮准确率不再可比。
+    # 这一条不是提示信息，而是「下面的 σ 能不能用」的开关。
+    nerr = {(rp, a): sum(1 for x in rows if x["arm"] == a
+                         and x.get("rep", 1) == rp and x.get("err"))
+            for rp in reps for a in arm_names}
+    if any(nerr.values()):
+        tot = sum(nerr.values())
+        print(f"\n⛔ 检出 {tot} 次调用失败，已**从下面所有统计的分母里剔除**"
+              f"（失败不是答错）。")
+        for a in arm_names:
+            per = [nerr[(rp, a)] for rp in reps]
+            print(f"     {a:<20} 逐轮失败 {per}")
+        skew = max(nerr.values()) - min(nerr.values())
+        if skew >= 5:
+            print(f"   ⚠️⚠️ 失败在轮次间**严重偏斜**（极差 {skew} 次）："
+                  "各轮分母不同，逐轮 σ 只能当下界读。")
+            print("      失败集中的那一轮实际样本更小，抖动会被低估。"
+                  "要拿准数请修掉故障后重跑。")
 
     # ── ① 每臂逐轮准确率 ─────────────────────────────────────────────
     hdr = "".join(f"{f'第{rp}轮':>9}" for rp in reps)
@@ -1002,6 +1044,11 @@ def _variance_report(rows: list[dict], arm_names: list[str],
                     xb = idx.get((cid, base))
                     if xb is None:
                         continue
+                    # ⚠️ 任一臂失败就整对丢弃。留下来会把「没跑成」当成
+                    # 「答错」，凭空送给另一臂一个"赢"。v16 里 rep3 有
+                    # 24 次失败，不丢的话 McNemar 会被这些假胜负带偏。
+                    if idx[(cid, a)].get("err") or xb.get("err"):
+                        continue
                     oa = idx[(cid, a)].get("ok_strict",
                                            idx[(cid, a)].get("ok", False))
                     ob = xb.get("ok_strict", xb.get("ok", False))
@@ -1020,13 +1067,26 @@ def _variance_report(rows: list[dict], arm_names: list[str],
                     / 2 ** nd)
             # 配对 MDE：需要多少净差才显著。σ_净 ≈ √nd（p=0.5 下的
             # 二项标准差 √(nd·.25)·2），换算成百分点要除以总题数。
-            ntot = len({x["cid"] for x in rows}) * len(reps) or 1
+            #
+            # ⚠️ 分母只数**没失败过**的配对数，与 win/lose 的口径一致。
+            npair = sum(
+                1 for rp in reps
+                for cid in {x["cid"] for x in rows if x.get("rep", 1) == rp}
+                if not any(x.get("err") for x in rows
+                           if x.get("rep", 1) == rp and x["cid"] == cid
+                           and x["arm"] in (a, base)))
+            ntot = npair or 1
             mde = Z * (nd ** 0.5) / 2 / ntot * 100
             flag = "✅" if p < 0.05 else "读不出"
             print(f"{f'{a} − {base}':<30}{win:>6}{lose:>6}{win-lose:>+6}"
                   f"{nd:>9}{p:>10.3f}{mde:>8.1f}pp  {flag}")
         print("   → 这是唯一能在几十题量级上读出 2~4pp 的口径。"
               "臂间比较**只应**用这一行下结论。")
+        # ⚠️ 「读不出」≠「两者等价」。它只说明在当前样本量下无法区分，
+        # 而不是证明没有差异。要把「无差异」当成结论，必须报出 MDE 并
+        # 说明"若真有 X pp 的效应，本实验有 80% 概率能看到它"。
+        print("   ⚠️ 「读不出」只意味着当前样本量不足以区分，"
+              "**不等于两臂等价**。")
 
     # ── ⑤ σ 本身的不确定性 ──────────────────────────────────────────
     # ⚠️ 这一条不能省。repeat=3 时 σ 的自由度只有 2，它自己的 95% 区间
