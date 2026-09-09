@@ -86,6 +86,7 @@ FILES = {
     "v14 (BCZ150 三臂)": "bcz_v14_full_150.json",
     "v15 (BCZ60 含notrace)": "bcz_v15_notrace_60.json",
     "v16 (BCZ60 3轮)": "bcz_v16_var3.json",
+    "v17 (BCZ289 2轮)": "bcz_v17_full289_x2.json",
 }
 data = {}
 for k, f in FILES.items():
