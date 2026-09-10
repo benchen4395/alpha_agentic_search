@@ -142,7 +142,24 @@ def load_bcz(limit: int = 0, topics: tuple[str, ...] = ()) -> list[Case]:
 # ════════════════════════════════════════════════════════════════════
 #                              判分
 # ════════════════════════════════════════════════════════════════════
-_PUNCT = re.compile(r"[\s,，。、；;：:！!？?（）()\[\]【】\"'`*_#\-—~]+")
+# ⚠️ 必须包含中点 `·`：中文人名的常见写法是「詹姆斯·帕金森」，
+# 而 gold 常写成不带中点的「詹姆斯帕金森」。漏掉它会把一次**完全
+# 正确**的回答判错。实测 v17 里 BCZ-103 就是这么丢的分。
+_PUNCT = re.compile(r"[\s,，。、；;：:！!？?（）()\[\]【】\"'`*_#\-—~·・]+")
+
+# gold 末尾的量词/单位。判分时要允许短答案省略它们。
+#
+# 【为什么】BCZ 的 gold 大量写成「8849米」「1996年」「九十八条」，
+# 而 `_ANSWER_FORMAT_HINT` 明确要求模型「不要带单位说明」。
+# 于是我们一边要求模型只写数字、一边拿带单位的 gold 去做包含匹配，
+# 「8849」永远匹配不上「8849米」—— 这是**评测在自相矛盾**，
+# 扣的是判分器的分，不是模型的分。
+#
+# ⚠️ 只在 gold 侧剥、且只剥**结尾**，不在回答侧剥：
+# 回答侧剥会放大假阳性（正文里的任意数字都更容易命中）。
+_GOLD_UNIT_TAIL = re.compile(
+    r"(米|公里|千米|厘米|毫米|年|月|日|天|小时|分钟|秒|岁|条|个|次|"
+    r"人|种|部|集|届|层|张|件|座|家|款|元|美元|万|亿|度|℃|%|percent)$")
 
 # 引用标注 [3] / [2,5] —— 它们是**溯源标记，不是答案内容**。
 # 判分前必须剥掉，否则 gold="6" 会被句尾的 "[6]" 命中。
@@ -252,7 +269,26 @@ def judge(answer_text: str, gold: str, *, strict: bool = False) -> bool:
 
 
 def _contains(haystack: str, g_norm: str, gold_raw: str) -> bool:
-    """归一化后的包含判定，数字答案额外做边界检查。"""
+    """归一化后的包含判定，数字答案额外做边界检查。
+
+    ⚠️ 额外允许 gold 省略结尾量词（见 `_GOLD_UNIT_TAIL`）。
+    这不是在放宽判分标准，而是在修一处**评测自相矛盾**：
+    prompt 要求模型「不要带单位」，gold 却带着单位去做包含匹配。
+    只放宽 gold 一侧、且要求剥完仍是完整的数字/词，
+    不会引入「答得长就更容易蒙对」那类系统性假阳性。
+    """
+    if _hit(haystack, g_norm):
+        return True
+    stripped = _GOLD_UNIT_TAIL.sub("", g_norm)
+    # 剥完不能变成空串或单个字符（"3个"→"3" 可以，"个"→"" 不行）
+    if stripped and stripped != g_norm and len(stripped) >= 1:
+        # 纯量词类 gold（如 "条"）剥完没有信息量，不参与匹配
+        if re.fullmatch(r"[\d.]+", stripped) or len(stripped) >= 2:
+            return _hit(haystack, stripped)
+    return False
+
+
+def _hit(haystack: str, g_norm: str) -> bool:
     if re.fullmatch(r"[\d.]+", g_norm):
         # 数字答案：要求前后不是数字，避免 41 命中 2041
         return re.search(rf"(?<![\d.]){re.escape(g_norm)}(?![\d.])",
