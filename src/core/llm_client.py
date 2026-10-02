@@ -32,6 +32,8 @@ ollama keep_alive 透传 + 启动预热
 from __future__ import annotations
 
 import os
+import random
+import threading
 import time
 from typing import Any, Iterator
 
@@ -39,6 +41,105 @@ from src.configs.models_config import (
     LLM_MAX_RETRIES, LLM_STREAM_TIMEOUT_SEC, LLM_TIMEOUT_SEC,
     OLLAMA_KEEP_ALIVE, get_stage_config, local_stages,
 )
+
+# ════════════════════════════════════════════════════════════════════════
+# 速率限制治理（RPM 节流 + 429 重试）
+# ════════════════════════════════════════════════════════════════════════
+# 【为什么必须有】共享网关（如 TokenVerse）按 **account 级 RPM** 限流，
+# 不是按模型。实测：10 并发打 40 条最小请求 → **30 成功 / 10 个 429**，
+# 错误体明确写着「当前 30 次/分钟，限制 30 次/分钟」。
+#
+# 【不处理会怎样 —— 这是本仓库最贵的一课】
+# `evals/run_multihop_eval.py` 的异常分支会把失败写成 `err` 行、
+# `ok=False`。而 429 **不是"答错"，是"没算出来"**。把它混进分母会：
+#   ① 直接压低准确率，且压低幅度与并发/时段相关 → 跨模型不可比；
+#   ② **把轮间 σ 压低而不是抬高** → MDE 虚低 → 读出假显著。
+# v16 报表就是这么废掉的：28/360 次 502 让 agentloop 的 σ 从 5.8pp
+# 看起来只有 1.0pp，MDE 虚低到 3.8pp。
+#
+# 更危险的是它**不是随机噪声**：`agentloop` 每题要 7 次 LLM 调用，
+# `baseline` 只要 1 次。同一个 RPM 天花板下，loop 臂撞 429 的概率
+# 是 baseline 的 7 倍 —— 这会**系统性地**让 loop 看起来更差，
+# 恰好与我们要检验的结论同方向。不修就等于预先写好了结论。
+#
+# 【解法】两层：
+#   1. 进程内全局令牌节流（_RateLimiter）—— 主动把请求压在上限之下；
+#   2. 遇到 429 仍指数退避重试（_is_rate_limit_error）—— 兜住节流
+#      算不准的情况（比如同账号其他进程也在跑）。
+# 两层都做满之后，429 应当**不出现在结果文件里**，而不是被记成答错。
+LLM_RPM_LIMIT: int = int(os.getenv("LLM_RPM_LIMIT", "0"))   # 0 = 不节流
+LLM_RATE_RETRIES: int = int(os.getenv("LLM_RATE_RETRIES", "8"))
+LLM_RATE_BACKOFF_BASE: float = float(os.getenv("LLM_RATE_BACKOFF_BASE", "4.0"))
+LLM_RATE_BACKOFF_MAX: float = float(os.getenv("LLM_RATE_BACKOFF_MAX", "90.0"))
+
+
+class _RateLimiter:
+    """进程内全局 RPM 节流器（滑动窗口）。
+
+    所有 stage 共用一个实例 —— 因为网关是按 **account** 限流的，
+    按 stage 各自限流起不到作用（5 个 stage 各限 30 就是 150）。
+
+    `limit<=0` 时完全退化成无操作，不影响默认行为。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stamps: list[float] = []
+
+    def acquire(self, limit: int) -> None:
+        if limit <= 0:
+            return
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                # 只保留 60s 窗口内的时间戳
+                self._stamps = [t for t in self._stamps if now - t < 60.0]
+                if len(self._stamps) < limit:
+                    self._stamps.append(now)
+                    return
+                # 窗口满了：等最老那条滑出去
+                wait = 60.0 - (now - self._stamps[0]) + 0.05
+            time.sleep(max(wait, 0.05))
+
+
+_RATE_LIMITER = _RateLimiter()
+
+
+def _is_rate_limit_error(e: Exception) -> bool:
+    """判断异常是否为速率限制（429）。
+
+    不依赖 openai SDK 的具体异常类型：不同版本的类名/层级不一致，
+    而网关也可能把 429 包在 APIStatusError 里。用 status_code 优先、
+    字符串兜底，是最稳的判法。
+    """
+    code = getattr(e, "status_code", None) or getattr(e, "code", None)
+    if code in (429, "429"):
+        return True
+    s = str(e)
+    return "429" in s or "频率过高" in s or "rate limit" in s.lower()
+
+
+def _call_with_rate_retry(fn, *, what: str = "llm"):
+    """执行 `fn()`，遇 429 时指数退避重试。
+
+    ⚠️ 只对**速率限制**重试。其它错误（404 模型不存在、403 无权限、
+    余额不足）立即抛出 —— 它们不会自愈，重试只是浪费墙钟，而且会
+    推迟熔断，让评测在故障状态下继续产出假数据。
+    """
+    delay = LLM_RATE_BACKOFF_BASE
+    for attempt in range(LLM_RATE_RETRIES + 1):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            if not _is_rate_limit_error(e) or attempt >= LLM_RATE_RETRIES:
+                raise
+            # 抖动：多个线程同时撞限流时，固定退避会让它们继续同步重试
+            sleep_s = min(delay, LLM_RATE_BACKOFF_MAX) * (1 + random.random() * 0.3)
+            print(f"[llm] ⏳ 429 限流，{sleep_s:.1f}s 后重试 "
+                  f"({attempt + 1}/{LLM_RATE_RETRIES}) [{what}]", flush=True)
+            time.sleep(sleep_s)
+            delay *= 2
+    raise RuntimeError("unreachable")
 
 
 def _coerce_keep_alive(v: Any) -> Any:
@@ -146,6 +247,29 @@ def _openai_safe_extra(extra: dict[str, Any]) -> dict[str, Any]:
 _OLLAMA_ONLY_KEYS: frozenset[str] = frozenset({"think", "keep_alive", "options"})
 
 
+# 空答案时是否「关掉思维链」重试。见 `_call_openai` 里的长注释。
+# 留一个开关是为了让评测能跑"不补救"的对照组（量化补救本身的影响）。
+_THINK_OFF_RETRY: bool = os.getenv(
+    "LLM_THINK_OFF_RETRY", "true").lower() not in ("0", "false", "no")
+
+
+def _extract(resp: Any) -> tuple[str, str]:
+    """从 OpenAI 兼容响应里取出 (content, reasoning_content)。
+
+    推理模型会把思维链放在非标准字段 `reasoning_content` 里。取它
+    不是为了用，而是为了**在日志里说清"空答案到底是怎么来的"** ——
+    区分"思维链吃光预算"（有 reasoning、无 content）和"模型真的没话说"
+    （两者都空）。这两种情况的处理方式完全不同。
+    """
+    try:
+        msg = resp.choices[0].message
+    except (AttributeError, IndexError):
+        return "", ""
+    content = (getattr(msg, "content", None) or "").strip()
+    reason = (getattr(msg, "reasoning_content", None) or "")
+    return content, reason
+
+
 # ============================================================
 # 非流式 Provider 适配层
 # ============================================================
@@ -215,18 +339,86 @@ def _call_openai(
     timeout, extra = _resolve_timeout(extra, LLM_TIMEOUT_SEC)
     client = OpenAI(api_key=api_key or "dummy", base_url=base_url,
                     timeout=timeout, max_retries=LLM_MAX_RETRIES)
-    resp = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        temperature=temperature,
-        # ⚠️ 注意这里**不注入 keep_alive**：它是 ollama 私有参数，
-        # OpenAI 兼容端点收到未知字段会直接 400。远端服务的模型常驻
-        # 由服务方保证，客户端无需也无权干预。
-        # 同理，配置里可能残留的 think/options 也必须先剔除，
-        # 否则切 provider 时会报 unexpected keyword argument。
-        **_openai_safe_extra(extra),
-    )
-    return resp.choices[0].message.content or ""
+    safe_extra = _openai_safe_extra(extra)
+
+    def _do(**overrides: Any):
+        # 节流放在**真正发请求之前**，且每次重试都重新取令牌 ——
+        # 否则重试本身会再次撞限流。
+        _RATE_LIMITER.acquire(LLM_RPM_LIMIT)
+        kw = {**safe_extra, **overrides}
+        return client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            # ⚠️ 注意这里**不注入 keep_alive**：它是 ollama 私有参数，
+            # OpenAI 兼容端点收到未知字段会直接 400。远端服务的模型常驻
+            # 由服务方保证，客户端无需也无权干预。
+            # 同理，配置里可能残留的 think/options 也必须先剔除，
+            # 否则切 provider 时会报 unexpected keyword argument。
+            **kw,
+        )
+
+    resp = _call_with_rate_retry(_do, what=model)
+    content, reason = _extract(resp)
+    if content:
+        return content
+
+    # ════════════════════════════════════════════════════════════════════
+    # 空答案补救：关闭思维链后重试
+    # ════════════════════════════════════════════════════════════════════
+    # 【现象】推理模型的 `reasoning_content` 与 `content` **共享**
+    # 同一份 max_tokens 预算。难题上思维链会把预算吃光，于是
+    # `finish_reason='length'` 且 content 为空。
+    #
+    # 【为什么必须在这里修】空答案在评测里被判为**答错**
+    # （`run_multihop_eval.py`: `ok_strict = False if blank else ...`），
+    # 而不是"没算出来"。又因为 `agentloop` 每题要 7~9 次 LLM 调用、
+    # `baseline` 只要 1 次，中招概率天然不对等 —— 这会**系统性地**
+    # 偏向某一臂，恰好与待检验的结论同方向。
+    #
+    # 【为什么是"关思维链"而不是"给更多预算"】实测 deepseek-v4-pro
+    # 同一道题（GAIA-090）：
+    #
+    #     max_tokens= 512 → reasoning  2227 字, content 0  ❌
+    #     max_tokens=1024 → reasoning  4078 字, content 0  ❌
+    #     max_tokens=2000 → reasoning  8372 字, content 0  ❌
+    #     max_tokens=4000 → reasoning 15943 字, content 0  ❌  99.6s
+    #
+    # 思维链长度**跟着预算走**，不是题目难度决定的固定值 —— 加预算
+    # 永远追不上。同题实测另外三条路也都失败：
+    #
+    #     思维链回收(salvage)      36.0s → content 0  ❌（又开了一轮长推理）
+    #     抑制推理指令(curb)      100.6s → content 0  ❌（指令压不住）
+    #     reasoning_effort=low    105.2s → content 0  ❌
+    #     reasoning_effort=none   103.8s → content 0  ❌
+    #
+    # 唯一有效的是**从协议层关掉思考**：
+    #
+    #     thinking={'type':'disabled'} → 26.9s, content 3733 字  ✅
+    #
+    # 既修对了又快 4 倍（99.6s → 26.9s）。注意 `reasoning_effort`
+    # 这类"调低强度"的参数在该网关上是**静默无效**的，只有显式
+    # disable 才真正生效 —— 所以不能用前者代替。
+    if not _THINK_OFF_RETRY:
+        return ""
+    try:
+        resp2 = _call_with_rate_retry(
+            lambda: _do(extra_body={"thinking": {"type": "disabled"}}),
+            what=f"{model}(think-off)",
+        )
+    except Exception as e:          # noqa: BLE001
+        # 不是所有网关都认这个字段（可能 400）。补救失败不该比
+        # 原始的空答案更糟，所以咽掉异常、退回空串。
+        print(f"[llm_client] ⚠️ {model} 关思维链重试失败："
+              f"{type(e).__name__}: {str(e)[:80]}")
+        return ""
+    content2, _ = _extract(resp2)
+    if content2:
+        print(f"[llm_client] ✓ {model} 空答案已由「关思维链」救回"
+              f"（原思维链 {len(reason)} 字吃光预算）")
+        return content2
+    print(f"[llm_client] ⚠️ {model} 关思维链后仍为空答案")
+    return ""
 
 
 # ============================================================

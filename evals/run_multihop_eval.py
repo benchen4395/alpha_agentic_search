@@ -153,7 +153,9 @@ from evals.datasets import (  # noqa: E402
     Case, extract_final_answer, judge, load_bcz, load_gaia,
 )
 from src.configs import config  # noqa: E402
-from src.configs.models_config import override_stage  # noqa: E402
+from src.configs.models_config import (  # noqa: E402
+    TOKENVERSE_API_KEY_ENV, TOKENVERSE_BASE_URL, override_stage,
+)
 from src.configs.prompts import build_summary_system  # noqa: E402
 from src.core.llm_client import chat as llm_chat  # noqa: E402
 from src.pipeline.evidence import build_evidence_block, build_user_message  # noqa: E402
@@ -697,9 +699,42 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=4000,
                     help="summary 输出上限（仅评测用，控制单题耗时）。"
                          "⚠️ 不要低于 4000，见 main() 内的说明")
+    # ════════════════════════════════════════════════════════════════════
+    # --model：把**全部** LLM stage 一次性切到同一个模型
+    # ════════════════════════════════════════════════════════════════════
+    # 【为什么需要它】此前所有结论（含唯一那条显著的 GAIA -22 题
+    # p=0.0038）都只在 `deepseek-v4-pro` 一个模型上测过。
+    # 这是最大的外部效度缺口：审稿人必然问「loop 有害，是 loop 的
+    # 问题还是这个 model 不够强？」
+    #
+    # 【为什么必须一次切全部 7 个 stage，而不是只切 summary】
+    # `docs/loop_agent_summary.md` §11.1 记过一次真实事故：
+    # `planner`/`search_agent`/`verifier` 挂在一个 402 的供应商上，
+    # 而 `baseline` 只用 `summary` 所以照常跑 —— 结论会变成
+    # 「loop agent 一无是处」，**完全是假的**。
+    # 只切 summary 会制造同构的偏差：loop 臂的 6 个决策 stage 仍停在
+    # 旧模型上，两臂就不再是"只差一个变量"。
+    ap.add_argument("--model", default="",
+                    help="把全部 7 个 LLM stage 切到该模型（TokenVerse）。"
+                         "留空则用 models_config.py 的默认配置。")
+    ap.add_argument("--tag", default="",
+                    help="写入每一行结果的标签（一般填模型名），"
+                         "供跨模型报表分组")
     args = ap.parse_args()
 
     LLM_TIMEOUT = args.llm_timeout
+
+    # 切模型必须在 **任何** LLM 调用之前完成（含 warmup）。
+    if args.model:
+        _LLM_STAGES = ("summary", "rewriter", "planner", "search_agent",
+                       "summary_extract", "update_agent", "verifier")
+        for st in _LLM_STAGES:
+            override_stage(st, provider="openai", model=args.model,
+                           base_url=TOKENVERSE_BASE_URL,
+                           api_key_env=TOKENVERSE_API_KEY_ENV)
+        print(f"[eval] 已把 {len(_LLM_STAGES)} 个 stage 全部切到 "
+              f"model={args.model}")
+        print(f"[eval]   {', '.join(_LLM_STAGES)}")
 
     # ════════════════════════════════════════════════════════════════════
     # 限制 summary 的输出长度（评测吞吐需要，不是在调优生产参数）
@@ -865,7 +900,8 @@ def _run_one_pass(cases, arm_names, r, rows: list[dict], rep: int,
                 kind = "⏱ 超时" if isinstance(e, TimeoutError) else "💥"
                 print(f"  {a:<9} {kind} {type(e).__name__}: {str(e)[:60]}")
                 rows.append({"cid": c.cid, "src": c.source, "level": c.level,
-                             "arm": a, "rep": rep, "ok": False, "ms": 0.0,
+                             "arm": a, "rep": rep, "tag": args.tag,
+                             "ok": False, "ms": 0.0,
                              "timeout": isinstance(e, TimeoutError),
                              "err": str(e)[:200]})
                 consec_fail += 1
@@ -905,7 +941,7 @@ def _run_one_pass(cases, arm_names, r, rows: list[dict], rep: int,
             ok = ok_strict          # 主口径用严格
             short = extract_final_answer(text or "")
             rows.append({"cid": c.cid, "src": c.source, "level": c.level,
-                         "arm": a, "rep": rep, "ok": ok,
+                         "arm": a, "rep": rep, "tag": args.tag, "ok": ok,
                          "ok_loose": ok_loose, "ok_strict": ok_strict,
                          "final_answer": short,
                          "ms": dt, "blank": blank,
