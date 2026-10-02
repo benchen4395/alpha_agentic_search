@@ -945,7 +945,9 @@ class TestEmptyContentRetry:
         class _Comp:
             def create(self, **kw):
                 seen.append(kw.get("messages"))
-                if len(seen) == 1:
+                # 补救链顺序：① 关思维链 ② 回收思维链 ③ 抑制推理。
+                # 前两步都返回空，才能走到这里要测的第 ③ 步。
+                if len(seen) <= 2:
                     return TestEmptyContentRetry._fake_resp("", "length", 900)
                 return TestEmptyContentRetry._fake_resp("ok")
 
@@ -964,10 +966,10 @@ class TestEmptyContentRetry:
         mod._call_openai(model="m", messages=orig, temperature=0.0,
                          extra={"max_tokens": 900},
                          base_url="http://x", api_key_env="")
-        assert len(seen) == 2
-        assert len(seen[1]) == len(orig), "不该新增消息，只改写最后一条 user"
-        assert CURB_RETRY_HINT.strip() in seen[1][-1]["content"]
-        assert "原始问题" in seen[1][-1]["content"], "原始内容不能被丢掉"
+        assert len(seen) == 3, f"应走完三级补救，实际 {len(seen)} 次调用"
+        assert len(seen[-1]) == len(orig), "不该新增消息，只改写最后一条 user"
+        assert CURB_RETRY_HINT.strip() in seen[-1][-1]["content"]
+        assert "原始问题" in seen[-1][-1]["content"], "原始内容不能被丢掉"
         assert orig[0]["content"] == "原始问题", (
             "不得就地修改调用方传入的 messages（会污染上层复用的对话）")
 
@@ -986,7 +988,8 @@ class TestEmptyContentRetry:
             def __init__(s, tmo, mr): s.tmo, s.mr = tmo, mr
             def create(s, **kw):
                 seen.append((s.tmo, s.mr))
-                if len(seen) == 1:
+                # 前两级补救（关思维链 / 回收思维链）返回空，走到抑制推理。
+                if len(seen) <= 2:
                     return TestEmptyContentRetry._fake_resp("", "length", 900)
                 return TestEmptyContentRetry._fake_resp("ok")
 
@@ -1209,11 +1212,19 @@ class TestReasoningSalvage:
         return calls
 
     def test_salvage_tried_before_curb_retry(self, monkeypatch):
-        """回收必须**先于**第二级补救 —— 实测快且更对症（10s）。"""
+        """回收必须**先于**抑制推理 —— 实测快且更对症（10s vs 100s+）。
+
+        ⚠️ 补救链顺序已更新为：① 关思维链 ② 回收思维链 ③ 抑制推理。
+        「关思维链」(`thinking={'type':'disabled'}`) 被插到最前面，是因为
+        实测它是**唯一稳定有效**的那一条（deepseek-v4-pro / GAIA-090：
+        26.9s 产出 3733 字，而回收 36s、抑制推理 100.6s 都仍为空）。
+        所以这里第 1 次补救（第 2 次调用）是关思维链，回收排第 2。
+        """
         from src.core import llm_client as mod
         calls = self._patch(monkeypatch, [
             self._resp("", "length", 1200, "推导过程……答案是 47"),
-            self._resp("第47天铺满。"),
+            self._resp("", "length", 1200, "推导过程……答案是 47"),  # 关思维链：空
+            self._resp("第47天铺满。"),                              # 回收：成功
         ])
         out = mod._call_openai(
             model="m", messages=[{"role": "user", "content": "q"}],
@@ -1221,13 +1232,18 @@ class TestReasoningSalvage:
             base_url="http://x", api_key_env="",
         )
         assert out == "第47天铺满。"
-        assert len(calls) == 2, "应只用 2 次调用（原始 + 回收），不该走第二级补救"
-        # 第二次是回收：把思维链作为 assistant 消息回灌
-        msgs = calls[1]["messages"]
+        assert len(calls) == 3, (
+            f"应为 原始 + 关思维链 + 回收 = 3 次，不该走到抑制推理，"
+            f"实际 {len(calls)}")
+        # 第 2 次是关思维链：靠 extra_body 显式关掉 thinking
+        assert calls[1].get("extra_body", {}).get("thinking", {}).get(
+            "type") == "disabled", "第 1 级补救必须是关思维链"
+        # 第 3 次是回收：把思维链作为 assistant 消息回灌
+        msgs = calls[2]["messages"]
         assert any(m["role"] == "assistant" and "推导过程" in m["content"]
                    for m in msgs), "回收调用必须回灌思维链"
-        # 且**没有**放大 max_tokens（那是下一级补救才做的事）
-        assert calls[1]["max_tokens"] <= 1500
+        # 且**没有**放大 max_tokens（放大这条路实测走不通）
+        assert calls[2]["max_tokens"] <= 1500
 
     def test_falls_back_to_curb_retry_when_salvage_fails(self, monkeypatch):
         """回收是概率性的（实测得过 0/3 也得过 2/3），失败必须能兜住。
@@ -1239,6 +1255,7 @@ class TestReasoningSalvage:
         from src.core import llm_client as mod
         calls = self._patch(monkeypatch, [
             self._resp("", "length", 1200, "思维链"),   # 原始：空
+            self._resp("", "length", 1200, "思维链"),   # 关思维链：也空
             self._resp("", "length", 1500, "思维链"),   # 回收：也空
             self._resp("无法确定"),                    # 抑制推理：成功
         ])
@@ -1248,11 +1265,12 @@ class TestReasoningSalvage:
             base_url="http://x", api_key_env="",
         )
         assert out == "无法确定"
-        assert len(calls) == 3, "回收失败后必须继续走抑制推理重试"
-        assert calls[2]["max_tokens"] == 1200, (
-            f"抑制推理重试不该改预算，实际 {calls[2]['max_tokens']}")
-        assert CURB_RETRY_HINT.strip() in calls[2]["messages"][-1]["content"], \
-            "第三次调用必须带上抑制推理的指令"
+        assert len(calls) == 4, (
+            f"前两级补救失败后必须继续走抑制推理，实际 {len(calls)} 次调用")
+        assert calls[3]["max_tokens"] == 1200, (
+            f"抑制推理重试不该改预算，实际 {calls[3]['max_tokens']}")
+        assert CURB_RETRY_HINT.strip() in calls[3]["messages"][-1]["content"], \
+            "最后一次调用必须带上抑制推理的指令"
 
     def test_degrades_to_reasoning_instead_of_empty(self, monkeypatch):
         """两级补救都失败时，返回思维链**优于**返回空字符串。

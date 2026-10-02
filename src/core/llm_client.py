@@ -39,7 +39,10 @@ from typing import Any, Iterator
 
 from src.configs.models_config import (
     LLM_MAX_RETRIES, LLM_STREAM_TIMEOUT_SEC, LLM_TIMEOUT_SEC,
-    OLLAMA_KEEP_ALIVE, get_stage_config, local_stages,
+    CURB_RETRY, CURB_RETRY_HINT,
+    OLLAMA_KEEP_ALIVE, REASONING_SALVAGE_CHARS, REASONING_SALVAGE_HINT,
+    REASONING_SALVAGE_MAX_TOKENS, RECOVER_FROM_REASONING,
+    get_stage_config, local_stages,
 )
 
 # ════════════════════════════════════════════════════════════════════════
@@ -253,6 +256,22 @@ _THINK_OFF_RETRY: bool = os.getenv(
     "LLM_THINK_OFF_RETRY", "true").lower() not in ("0", "false", "no")
 
 
+def _append_curb_hint(messages: list[dict]) -> list[dict]:
+    """把"别展开长推理"的指令追加到最后一条 user 消息上。
+
+    为什么是**改写最后一条 user** 而不是新增一条消息：新增会改变对话
+    轮次结构，部分模型对"连续两条 user"的处理不一致；改写则保持原有
+    形状，只有内容变长。
+    """
+    out = [dict(m) for m in messages]
+    for m in reversed(out):
+        if m.get("role") == "user":
+            m["content"] = (m.get("content") or "") + CURB_RETRY_HINT
+            return out
+    out.append({"role": "user", "content": CURB_RETRY_HINT.strip()})
+    return out
+
+
 def _extract(resp: Any) -> tuple[str, str]:
     """从 OpenAI 兼容响应里取出 (content, reasoning_content)。
 
@@ -341,12 +360,21 @@ def _call_openai(
                     timeout=timeout, max_retries=LLM_MAX_RETRIES)
     safe_extra = _openai_safe_extra(extra)
 
+    # 补救调用专用 client：`max_retries=0`。
+    # 补救本身就是"重试"，再叠一层 SDK 网络重试会让耗时成倍放大 ——
+    # 三级补救 × 2 次网络重试 = 最坏 6 次请求，在 25 RPM 的闸门下
+    # 足以把单题拖到几分钟。
+    def _retry_client():
+        return OpenAI(api_key=api_key or "dummy", base_url=base_url,
+                      timeout=timeout, max_retries=0)
+
     def _do(**overrides: Any):
         # 节流放在**真正发请求之前**，且每次重试都重新取令牌 ——
         # 否则重试本身会再次撞限流。
         _RATE_LIMITER.acquire(LLM_RPM_LIMIT)
         kw = {**safe_extra, **overrides}
-        return client.chat.completions.create(
+        cli = _retry_client() if overrides else client
+        return cli.chat.completions.create(
             model=model,
             messages=messages,
             temperature=temperature,
@@ -362,6 +390,20 @@ def _call_openai(
     content, reason = _extract(resp)
     if content:
         return content
+
+    # 只在**确认是预算截断**时补救。`finish_reason='stop'` 而 content 为空
+    # 是模型主动选择不输出（实测见过 reasoning_tokens=7106 后仍返回空），
+    # 那不是预算问题，补救只会白烧调用 —— 而每次多余调用都要占 RPM 配额，
+    # 在 25 RPM 的闸门下会直接拖慢整轮评测。
+    finish = ""
+    try:
+        finish = getattr(resp.choices[0], "finish_reason", "") or ""
+    except (AttributeError, IndexError):
+        pass
+    if finish != "length":
+        print(f"[llm_client] ⚠️ {model} 返回空内容"
+              f"（finish_reason={finish!r}）—— 非预算截断，不补救")
+        return ""
 
     # ════════════════════════════════════════════════════════════════════
     # 空答案补救：关闭思维链后重试
@@ -399,25 +441,108 @@ def _call_openai(
     # 既修对了又快 4 倍（99.6s → 26.9s）。注意 `reasoning_effort`
     # 这类"调低强度"的参数在该网关上是**静默无效**的，只有显式
     # disable 才真正生效 —— 所以不能用前者代替。
-    if not _THINK_OFF_RETRY:
-        return ""
-    try:
-        resp2 = _call_with_rate_retry(
-            lambda: _do(extra_body={"thinking": {"type": "disabled"}}),
-            what=f"{model}(think-off)",
-        )
-    except Exception as e:          # noqa: BLE001
-        # 不是所有网关都认这个字段（可能 400）。补救失败不该比
-        # 原始的空答案更糟，所以咽掉异常、退回空串。
-        print(f"[llm_client] ⚠️ {model} 关思维链重试失败："
-              f"{type(e).__name__}: {str(e)[:80]}")
-        return ""
-    content2, _ = _extract(resp2)
-    if content2:
-        print(f"[llm_client] ✓ {model} 空答案已由「关思维链」救回"
-              f"（原思维链 {len(reason)} 字吃光预算）")
-        return content2
-    print(f"[llm_client] ⚠️ {model} 关思维链后仍为空答案")
+    content2 = reason2 = ""
+    if _THINK_OFF_RETRY:
+        try:
+            resp2 = _call_with_rate_retry(
+                lambda: _do(extra_body={"thinking": {"type": "disabled"}}),
+                what=f"{model}(think-off)",
+            )
+            content2, reason2 = _extract(resp2)
+        except Exception as e:      # noqa: BLE001
+            # 不是所有网关都认 `thinking` 字段（可能直接 400）。
+            # ⚠️ 这里**必须继续往下走**而不是 return ""：补救链的意义
+            # 就在于每一级的失败模式不同，前一级炸了恰恰是后一级存在的
+            # 理由。早退会让"某网关不支持这个字段"连带废掉另外两级补救。
+            print(f"[llm_client] ⚠️ {model} 关思维链重试失败："
+                  f"{type(e).__name__}: {str(e)[:80]}，继续后续补救")
+        if content2:
+            print(f"[llm_client] ✓ {model} 空答案已由「关思维链」救回"
+                  f"（原思维链 {len(reason)} 字吃光预算）")
+            return content2
+        print(f"[llm_client] ⚠️ {model} 关思维链后仍为空答案，尝试后续补救")
+
+    # ── 补救第 2 步：回收思维链 ────────────────────────────────────────
+    #
+    # 关思考失败后才走到这里（例如网关不认 `thinking` 字段、或认了但
+    # 仍不出正文）。思路：content 为空不等于模型没想出来 —— 思维链里
+    # 往往已躺着完整推理，只差最后一句没预算写。把它回灌成 assistant
+    # 消息再要一句结论，模型不会重新推导，思维链会急剧收缩。
+    #
+    # ⚠️ 实测它在 deepseek-v4-pro 上**会失败**（36s 仍为空，因为又开了
+    # 一轮长推理）—— 但它是**概率性**的补救，在别的模型/别的题上救回过。
+    # 留着它的代价只是一次调用，收益是多一条独立的失败路径。
+    if RECOVER_FROM_REASONING and reason.strip():
+        try:
+            salvage_extra = dict(safe_extra)
+            salvage_extra["max_tokens"] = REASONING_SALVAGE_MAX_TOKENS
+            _RATE_LIMITER.acquire(LLM_RPM_LIMIT)
+            resp3 = _retry_client().chat.completions.create(
+                model=model,
+                messages=list(messages) + [
+                    {"role": "assistant",
+                     "content": "（我已完成的分析）\n"
+                                + reason[-REASONING_SALVAGE_CHARS:]},
+                    {"role": "user", "content": REASONING_SALVAGE_HINT},
+                ],
+                temperature=temperature,
+                **salvage_extra,
+            )
+            content3, _ = _extract(resp3)
+            if content3:
+                print(f"[llm_client] ✓ {model} 空答案已由「回收思维链」"
+                      f"救回（{len(content3)} 字）")
+                return content3
+        except Exception as e:      # noqa: BLE001
+            # 补救是尽力而为，失败不能影响后面的降级。
+            print(f"[llm_client] ⚠️ 回收思维链异常："
+                  f"{type(e).__name__}: {str(e)[:80]}")
+
+    # ── 补救第 3 步：抑制推理指令 ──────────────────────────────────────
+    #
+    # 前两步都失败时，用 prompt 层的指令要求模型别展开长推理、允许它
+    # 直接说"无法确定"。
+    #
+    # 为什么"无法确定"是可接受的产出：它严格优于空字符串。空串在评测里
+    # 必被判错；"无法确定"能让上层 loop 知道该换角度继续找。
+    #
+    # ⚠️ 实测在 deepseek-v4-pro 上这条也失败（100.6s 仍为空，指令压不住
+    # 它的思维链）。排在最后正是因为它最贵又最不可靠。
+    if CURB_RETRY:
+        try:
+            curb_msgs = _append_curb_hint(messages)
+            _RATE_LIMITER.acquire(LLM_RPM_LIMIT)
+            # max_retries=0：这是补救调用，再叠网络重试只会翻倍耗时。
+            resp4 = _retry_client().chat.completions.create(
+                model=model, messages=curb_msgs,
+                temperature=temperature, **safe_extra,
+            )
+            content4, reason4 = _extract(resp4)
+            if content4:
+                print(f"[llm_client] ✓ {model} 空答案已由「抑制推理」"
+                      f"救回（{len(content4)} 字）")
+                return content4
+            reason2 = reason2 or reason4
+        except Exception as e:      # noqa: BLE001
+            print(f"[llm_client] ⚠️ 抑制推理重试异常："
+                  f"{type(e).__name__}: {str(e)[:80]}")
+
+    # ── 最后兜底：把思维链尾部当答案返回 ──────────────────────────────
+    #
+    # 所有补救都失败时，与其返回空字符串，不如返回思维链尾部。
+    # 理由：思维链里**通常已包含结论**，只是没被整理成正文。对下游来说
+    # "一段含答案的粗糙文本"严格优于"空字符串"—— 后者在评测里一定被判错，
+    # 前者至少有机会被 judge / 答案抽取器命中。
+    #
+    # 取**尾部**而非头部：结论在末尾。加显式标记，便于人工排查时
+    # 区分"降级产物"和"正常输出"。
+    fallback = (reason2 or reason).strip()
+    if fallback:
+        print(f"[llm_client] ⚠️ {model} 各级补救均未产出正文，"
+              f"降级返回思维链尾部（{len(fallback)} 字）")
+        return ("【注：以下为模型推理过程，正文因预算截断未生成】\n"
+                + fallback[-REASONING_SALVAGE_CHARS:])
+    print(f"[llm_client] ⚠️ {model} 补救后仍为空答案，且无思维链可降级")
     return ""
 
 
