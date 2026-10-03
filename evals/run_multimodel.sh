@@ -123,9 +123,33 @@ MODELS=(
   "claude-opus-4.8"
 )
 
+# ════════════════════════════════════════════════════════════════════════
+# 并发度：**同时跑几个模型**
+# ════════════════════════════════════════════════════════════════════════
+# 串行跑实测 16h/模型 × 10 模型 = 6.7 天。网关侧确实有余量：
+#     实际用量 1.9 RPM / 上限 25 RPM  →  13 倍
+# 但**真正的约束是内存，不是 RPM**。
+#
+# 【踩坑记录 —— 并发度拍到 5，五个进程全被 OOM 杀掉】
+# 当时量了一下 `ps` 里的 RSS 得到 0.12 GB，就据此判断"内存不是约束"。
+# 这个读数是错的：量的那一刻进程才刚启动，**FAISS 索引还没加载完**。
+# 每个评测进程要独占一份
+#     wiki_zh_emb_hnsw.faiss   2.4 GB
+#   + bge-m3 embedder（fp16/mps）约 1.5 GB
+# 合计 ~4 GB。5 × 4 = 20 GB > 本机 18 GB，于是五个进程齐刷刷死在
+# `[wiki] loading chunk meta ...` 这一行，日志里连异常都没有。
+#
+# 教训：测资源占用必须等进程进入**稳定态**再量。启动瞬间的 RSS 对
+# "能并发几个"这个问题毫无参考价值，而且它偏小的方向恰好会诱导你
+# 把并发度定得过高。
+#
+# 2 × 4 GB = 8 GB，给系统和 MPS 留足余量。
+JOBS="${JOBS:-2}"
+
 echo "════════════════════════════════════════════════════════════════"
 echo " 跨模型验证实验"
 echo "   模型数  : ${#MODELS[@]}"
+echo "   并发度  : $JOBS"
 echo "   题数    : $LIMIT (GAIA levels=$LEVELS)"
 echo "   臂      : $ARMS"
 echo "   重复轮  : $REPEAT"
@@ -133,96 +157,78 @@ echo "   RPM节流 : $LLM_RPM_LIMIT"
 echo "   开始    : $(date '+%F %T')"
 echo "════════════════════════════════════════════════════════════════"
 
-for m in "${MODELS[@]}"; do
-  safe="${m//\//_}"
-  out="$OUT_DIR/gaia_${safe}_x${REPEAT}.json"
-  log="$LOG_DIR/${safe}_x${REPEAT}.log"
+# 单模型的完整执行流程（含熔断等待重试），放进函数以便后台并发调用。
+run_model() {
+  local m="$1"
+  local safe="${m//\//_}"
+  local out="$OUT_DIR/gaia_${safe}_x${REPEAT}.json"
+  local log="$LOG_DIR/${safe}_x${REPEAT}.log"
+  local want=$(( LIMIT * 2 * REPEAT ))
 
   if [ -s "$out" ]; then
     # ⚠️ 「文件非空」不等于「跑完了」。曾经因为只看这一条，把一份
     # 只有 25/464 行的中断产物当成了完成品直接 skip —— 那 25 行里还有
     # 12 行是网络错误，如果没发现，汇总表会拿它当该模型的正式成绩。
-    # 判据改成"行数是否达到 题目数 × 臂数 × 轮数"。
+    local rows
     rows=$("$PY" -c "
 import json,sys
 try: d=json.load(open('$out'))
 except Exception: print(0); sys.exit()
 print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
-    want=$(( LIMIT * 2 * REPEAT ))
     if [ "${rows:-0}" -ge "$want" ]; then
-      echo "[skip] $m -> $out 已完成（${rows} 行）"
-      continue
+      echo "[skip] $m 已完成（${rows} 行）"
+      return 0
     fi
-    echo "[redo] $m -> $out 只有 ${rows}/${want} 行（上次中断），重跑"
+    echo "[redo] $m 只有 ${rows}/${want} 行，断点续跑"
   fi
 
-  # ════════════════════════════════════════════════════════════════════
-  # 单模型执行：**区分「模型问题」和「网络问题」**
-  # ════════════════════════════════════════════════════════════════════
-  # 【踩坑记录 —— 一次断网烧掉 8 个模型】
-  # 上一版把所有非零退出码都当成"这个模型不行，换下一个"。结果夜里断网，
-  # 每个模型从第 1 题就 APIConnectionError，连续 12 次触发熔断退出，
-  # 编排器就"继续下一个" —— 10 个模型里 8 个在 30 分钟内被依次烧光，
-  # 每个只留下 6 题 × 全故障的垃圾产出。
-  #
-  # 要命的是这种失败**长得像真结果**：产出文件非空、报表照常生成、
-  # 准确率 0/6，看上去像"这些模型都很差"。
-  #
-  # 修法的关键是 `run_multihop_eval.py` 的退出码本来就分了层：
-  #     2  = 基建故障（熔断：连续 12 次调用失败）→ 网络/鉴权问题，会自愈
-  #     其他非零 = 真异常 → 这个模型确实有问题
-  # 所以退出码 2 必须**原地等网络恢复后重试同一个模型**，而不是往下走。
-  attempt=0
+  local attempt=0
   while : ; do
     attempt=$(( attempt + 1 ))
-    echo ""
-    echo "──────────────────────────────────────────────────────────────"
-    echo "[run ] $m  第 ${attempt} 次尝试  ($(date '+%F %T'))"
-    echo "──────────────────────────────────────────────────────────────"
+    echo "[run ] $m 第 ${attempt} 次尝试 ($(date '+%F %T'))"
 
-    # ⚠️ 必须 `if ! cmd; then` 而不是 `cmd; rc=$?; if [ $rc -ne 0 ]`。
-    # 上一版写成 `echo "退出码 $rc（熔断）"`，在 `set -u` 下直接炸：
-    #     line 148: rc（: unbound variable
-    # 原因不是 `$rc` 没赋值，而是后面紧跟全角括号「（」—— bash 解析变量名
-    # 时会把这段多字节 UTF-8 并进名字里，于是去找一个叫 `rc（` 的变量。
-    # 中文标点和 `$var` 相邻时全都会中招。这里用 `set +e` 显式取码，
-    # 并保证 `$rc` 后面永远跟 ASCII 空格。
+    # ⚠️ `$rc` 后面必须跟 ASCII 空格。上一版写成 `退出码 $rc（熔断）`，
+    # bash 会把全角括号的多字节并进变量名，在 `set -u` 下炸成
+    # `rc（: unbound variable`，脚本静默死在第 1 个模型之后。
     set +e
     "$PY" evals/run_multihop_eval.py \
-          --dataset gaia \
-          --limit "$LIMIT" \
-          --levels "$LEVELS" \
-          --arms "$ARMS" \
-          --repeat "$REPEAT" \
-          --model "$m" \
-          --tag "$m" \
-          --out "$out" \
-          > "$log" 2>&1
-    rc=$?
+          --dataset gaia --limit "$LIMIT" --levels "$LEVELS" \
+          --arms "$ARMS" --repeat "$REPEAT" \
+          --model "$m" --tag "$m" --out "$out" \
+          >> "$log" 2>&1
+    local rc=$?
     set -e
 
     if [ "$rc" -eq 0 ]; then
-      echo "[done] $m -> $out  ($(date '+%F %T'))"
-      break
+      echo "[done] $m -> $out ($(date '+%F %T'))"
+      return 0
     fi
 
+    # 被信号杀掉（OOM 最常见）：bash 报 128+signo，137=SIGKILL。
+    # 这类死法在模型日志里**不留任何异常**，只是停在加载索引那一行，
+    # 极易被误读成"卡住了"。必须显式点出来，否则排查会跑偏。
+    if [ "$rc" -ge 128 ]; then
+      echo "[kill] $m 被信号 $(( rc - 128 )) 杀掉（rc=$rc）"
+      echo "       137=SIGKILL，几乎总是内存不足：每进程要独占 2.4GB"
+      echo "       FAISS 索引 + 约 1.5GB embedder。把 JOBS 调小再试。"
+      return 0
+    fi
+
+    # 退出码分层：2 = 基建故障（熔断），其他 = 该模型自身异常。
+    # 【踩坑记录】上一版把两者混为一谈，一律"换下一个模型"。结果一次
+    # 夜间断网在 30 分钟内依次烧光 8 个模型，每个只留 6 题×全故障的
+    # 产出 —— 而这种产出长得像真结果：文件非空、报表照常生成、
+    # 准确率 0/6，极易被读成"这些模型都很差"。
     if [ "$rc" -ne 2 ]; then
-      echo "[warn] $m 退出码 $rc —— 非基建故障，判定为该模型自身异常"
-      echo "       日志: $log"
-      echo "       继续下一个模型 —— 单个模型失败不该中断整轮对比。"
-      break
+      echo "[warn] $m 退出码 $rc —— 非基建故障，判定为模型自身异常，放弃"
+      return 0
     fi
 
-    # rc=2：基建故障。等网络恢复，**重试同一个模型**。
-    # 不设重试上限：断网可能持续数小时，而这轮实验本身要跑几天 ——
-    # 宁可无限等，也不要在"网络恰好不通"的那几分钟里把模型判死。
-    # 真·鉴权/余额问题会在探活里一直失败，届时日志会持续打印，人工可见。
-    echo "[hold] $m 触发熔断（基建故障），等待网络恢复后重试同一模型"
-    echo "       日志: $log"
-    waited=0
+    echo "[hold] $m 触发熔断（基建故障），等网络恢复后重跑同一模型"
+    local waited=0
     while : ; do
       if "$PY" - <<'PROBE' >/dev/null 2>&1
-import os, sys
+import os
 from openai import OpenAI
 cli = OpenAI(base_url=os.environ.get("TOKENVERSE_BASE_URL",
                                      "https://INTERNAL_GATEWAY_REDACTED"),
@@ -233,16 +239,24 @@ cli.chat.completions.create(model="deepseek-v4-pro",
                             max_tokens=4)
 PROBE
       then
-        echo "       网络已恢复（等待 ${waited} 分钟），重跑 $m"
+        echo "[hold] $m 网络已恢复（等待 ${waited} 分钟），重跑"
         break
       fi
       sleep 300
       waited=$(( waited + 5 ))
-      [ $(( waited % 30 )) -eq 0 ] && \
-        echo "       仍未恢复，已等待 ${waited} 分钟 ($(date '+%F %T'))"
     done
   done
+}
+
+# 并发调度：维持最多 $JOBS 个模型同时在跑。
+for m in "${MODELS[@]}"; do
+  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do
+    sleep 20
+  done
+  run_model "$m" &
+  sleep 3      # 错开启动，避免同时 warmup 抢资源
 done
+wait
 
 echo ""
 echo "════════════════════════════════════════════════════════════════"
