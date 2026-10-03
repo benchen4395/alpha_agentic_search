@@ -812,7 +812,33 @@ def main() -> int:
     r.warmup(verbose=False)
 
     arm_names = [a for a in args.arms.split(",") if a in ARMS]
+
+    # ════════════════════════════════════════════════════════════════════
+    # 断点续跑：从已有产出里恢复，只补没跑过的 (cid, arm, rep)
+    # ════════════════════════════════════════════════════════════════════
+    # 【为什么必须有】这轮跨模型实验要跑 10 模型 × 116 题 × 2 臂 × 2 轮，
+    # 单模型就要数小时。实测 24 小时内遇到**两次**断网，而此前每次重试
+    # 都从第 1 题重新开始 —— 只要断网间隔短于单模型耗时，进度就永远
+    # 推不到头，无限重跑。
+    #
+    # ⚠️ 只恢复**成功**的行，带 `err` 的一律丢弃重跑：
+    # 故障行是基建问题的产物而非模型表现，留着会污染准确率和方差统计
+    # （断网那次就留下过 8 个模型 × 12 行全故障的产出，报表照常生成、
+    # 准确率 0/6，看上去像"这些模型都很差"）。
     rows: list[dict] = []
+    outp_pre = Path(args.out)
+    if outp_pre.exists():
+        try:
+            prev = json.loads(outp_pre.read_text())
+            if isinstance(prev, list):
+                rows = [x for x in prev
+                        if isinstance(x, dict) and not x.get("err")]
+                if rows:
+                    print(f"[resume] 从 {outp_pre} 恢复 {len(rows)} 行有效结果"
+                          f"（丢弃 {len(prev) - len(rows)} 行故障行）")
+        except (json.JSONDecodeError, OSError) as e:
+            print(f"[resume] 读取旧产出失败，从头开始：{type(e).__name__}")
+            rows = []
 
     # ════════════════════════════════════════════════════════════════════
     # 重复轮次（--repeat）：把「运行间方差」变成可测量的量
@@ -887,10 +913,30 @@ def _run_one_pass(cases, arm_names, r, rows: list[dict], rep: int,
     consec_fail = 0
     FAIL_FAST_N = int(os.getenv("EVAL_FAIL_FAST_N", "12"))
 
+    # 断点续跑：已有成功结果的 (cid, arm, rep) 直接跳过。
+    done = {(x.get("cid"), x.get("arm"), x.get("rep"))
+            for x in rows if not x.get("err")}
+
+    # 增量落盘：每题跑完就写一次。
+    # ⚠️ 这与 main() 里"统一在最后落盘"的设计有冲突，取舍是刻意的 ——
+    # 原设计是为了避免中途产出被误读成最终报表，但代价是进程一旦被
+    # 断网/熔断打断，**整轮结果全丢**。改成增量写之后，中途文件确实
+    # 是不完整的，但它只是 JSON 明细（不含报表），而编排器会按行数
+    # 判断完整性，不会把半份数据当成绩。丢几小时算力比这个风险大得多。
+    outp_inc = Path(args.out)
+    outp_inc.parent.mkdir(parents=True, exist_ok=True)
+
+    def _flush() -> None:
+        outp_inc.write_text(json.dumps(rows, ensure_ascii=False, indent=1))
+
     for n, c in enumerate(cases, 1):
+        pending = [a for a in arm_names if (c.cid, a, rep) not in done]
+        if not pending:
+            print(f"[{n}/{len(cases)}] {c.cid} ✓ 已完成，跳过")
+            continue
         print(f"\n{'='*88}\n[{n}/{len(cases)}] {c.cid} (L{c.level}) "
               f"{c.question[:70]}…\n  gold: {c.answer}")
-        for a in arm_names:
+        for a in pending:
             t0 = time.perf_counter()
             try:
                 text, meta = ARMS[a](r, c.question)
@@ -915,10 +961,7 @@ def _run_one_pass(cases, arm_names, r, rows: list[dict], rep: int,
                     print(f"   已完成 {n-1}/{len(cases)} 题，"
                           f"明细仍会写入以便排查。")
                     print(f"{'='*88}")
-                    outp = Path(args.out)
-                    outp.parent.mkdir(parents=True, exist_ok=True)
-                    outp.write_text(json.dumps(rows, ensure_ascii=False,
-                                               indent=1))
+                    _flush()
                     _report(rows, arm_names)
                     return 2
                 continue
@@ -980,6 +1023,9 @@ def _run_one_pass(cases, arm_names, r, rows: list[dict], rep: int,
             if meta.get("visits"):
                 print(f"      深读 {len(meta['visits'])} 次: "
                       f"{'; '.join(meta['visits'][:3])}")
+
+        # 每题跑完落一次盘：断网/熔断时已完成的题不会丢。
+        _flush()
 
     return 0
 
