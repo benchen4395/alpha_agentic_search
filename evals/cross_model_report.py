@@ -147,6 +147,19 @@ def main() -> int:
         print("用法: python evals/cross_model_report.py <dir_or_file> [<file2> ...]")
         return 1
 
+    # 作废数据：搜索 API 已变更，与当前跑次不可比，必须排除。
+    #
+    # 【为什么要在代码里硬挡】`gaia_v18_full116_x4.json` 是历史跑次，
+    # 用的是**旧搜索后端**（模型相同，但检索质量与延迟差 4 倍）。它是
+    # 唯一跑出显著结果（net=-22, p=0.0038）的文件 —— 恰恰因为显著，
+    # 一旦被误并进报表就会直接改变论文结论，而且方向是"看起来更漂亮"
+    # 的那一侧，极难被察觉。
+    #
+    # 它还有个隐患：`tag` 字段为空（跑在 --model 参数存在之前），
+    # 按 tag 分组时会落进一个无名组，看上去像是某次正常跑次。
+    # 详见 evals/DATA_PROVENANCE.md
+    _STALE = {"gaia_v18_full116_x4.json"}
+
     # 收集所有 JSON 文件
     paths: list[Path] = []
     for arg in sys.argv[1:]:
@@ -157,6 +170,13 @@ def main() -> int:
             paths.append(p)
         else:
             print(f"[warn] 找不到 {arg}", file=sys.stderr)
+
+    _dropped = [p for p in paths if p.name in _STALE]
+    for p in _dropped:
+        print(f"[skip] 已排除作废数据 {p.name}"
+              f"（搜索 API 变更，见 evals/DATA_PROVENANCE.md）",
+              file=sys.stderr)
+    paths = [p for p in paths if p.name not in _STALE]
 
     if not paths:
         print("没有找到任何 JSON 文件")
