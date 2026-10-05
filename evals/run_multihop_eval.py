@@ -154,7 +154,8 @@ from evals.datasets import (  # noqa: E402
 )
 from src.configs import config  # noqa: E402
 from src.configs.models_config import (  # noqa: E402
-    TOKENVERSE_API_KEY_ENV, TOKENVERSE_BASE_URL, override_stage,
+    OLLAMA_HOST, TOKENVERSE_API_KEY_ENV, TOKENVERSE_BASE_URL,
+    get_stage_config, override_stage,
 )
 from src.configs.prompts import build_summary_system  # noqa: E402
 from src.core.llm_client import chat as llm_chat  # noqa: E402
@@ -715,7 +716,9 @@ def main() -> int:
     # 只切 summary 会制造同构的偏差：loop 臂的 6 个决策 stage 仍停在
     # 旧模型上，两臂就不再是"只差一个变量"。
     ap.add_argument("--model", default="",
-                    help="把全部 7 个 LLM stage 切到该模型（TokenVerse）。"
+                    help="把全部 7 个 LLM stage 切到该模型。默认走 "
+                         "TokenVerse；加 `ollama:` 前缀则走本地 ollama"
+                         "（例：ollama:qwen3:4b-instruct-2507-q8_0）。"
                          "留空则用 models_config.py 的默认配置。")
     ap.add_argument("--tag", default="",
                     help="写入每一行结果的标签（一般填模型名），"
@@ -728,12 +731,45 @@ def main() -> int:
     if args.model:
         _LLM_STAGES = ("summary", "rewriter", "planner", "search_agent",
                        "summary_extract", "update_agent", "verifier")
-        for st in _LLM_STAGES:
-            override_stage(st, provider="openai", model=args.model,
-                           base_url=TOKENVERSE_BASE_URL,
-                           api_key_env=TOKENVERSE_API_KEY_ENV)
-        print(f"[eval] 已把 {len(_LLM_STAGES)} 个 stage 全部切到 "
-              f"model={args.model}")
+        # `ollama:` 前缀切到本地推理。
+        #
+        # 【为什么需要】论文里"loop agent 有害"的那个关键数据点
+        # （net=-22, p=0.0038）跑在本地小模型上，但那次跑在 `--model`
+        # 参数存在**之前**，产出里连 tag 都没有。也就是说整篇论文最强的
+        # 那个结论当时**无法用同一套流程复现** —— 审稿人一问就塌。
+        # 加上这个前缀后，强模型（TokenVerse）和弱模型（本地）就能走
+        # 完全相同的代码路径，"loop 有害与否取决于基座能力"这个主张
+        # 才算有对称的证据。
+        if args.model.startswith("ollama:"):
+            local_model = args.model[len("ollama:"):]
+            # ⚠️ 必须显式设 `num_ctx`。
+            #
+            # 【踩坑记录 —— 一个会凭空制造出"loop 有害"的默认值】
+            # ollama 的 `num_ctx` 默认 **4096**，与模型自身的能力无关
+            # （qwen3:4b-instruct 实际支持 262144）。而本评测里：
+            #     baseline  提示词约 1~2k tokens  → 不超
+            #     agentloop 提示词约 4.6k tokens  → 400 超长，整题判故障
+            # 故障被记为"答错"，于是**只有 loop 臂被系统性扣分** ——
+            # 这个偏差的方向恰好与待检验的结论一致，等于预先写好答案。
+            #
+            # 这正是历史那次 net=-22 的最大嫌疑：那次跑在本地模型上，
+            # 若当时也是 4096 默认值，"loop 有害"就可能主要是上下文
+            # 截断的产物，而不是多跳推理本身的问题。本次重跑的全部
+            # 意义就在于把这个变量摁住，所以这里绝不能依赖默认值。
+            ctx = int(os.getenv("EVAL_OLLAMA_NUM_CTX", "32768"))
+            for st in _LLM_STAGES:
+                override_stage(st, provider="ollama", model=local_model,
+                               base_url=OLLAMA_HOST, api_key_env="",
+                               extra={"options": {"num_ctx": ctx}})
+            print(f"[eval] 已把 {len(_LLM_STAGES)} 个 stage 全部切到 "
+                  f"本地 ollama model={local_model} (num_ctx={ctx})")
+        else:
+            for st in _LLM_STAGES:
+                override_stage(st, provider="openai", model=args.model,
+                               base_url=TOKENVERSE_BASE_URL,
+                               api_key_env=TOKENVERSE_API_KEY_ENV)
+            print(f"[eval] 已把 {len(_LLM_STAGES)} 个 stage 全部切到 "
+                  f"model={args.model}")
         print(f"[eval]   {', '.join(_LLM_STAGES)}")
 
     # ════════════════════════════════════════════════════════════════════
@@ -788,7 +824,15 @@ def main() -> int:
               f"会吃光预算导致空答案，进而被判错）。已自动抬到 "
               f"{MIN_SAFE_MAX_TOKENS}。")
         args.max_tokens = MIN_SAFE_MAX_TOKENS
-    override_stage("summary", extra={"max_tokens": args.max_tokens})
+    # ⚠️ 必须**合并**而不是覆盖已有的 extra。
+    # `override_stage()` 内部是浅 update，直接传 `extra={...}` 会把该
+    # stage 原有的整个 extra 字典替换掉。踩到过：上面给本地 ollama 设的
+    # `extra={"options": {"num_ctx": 32768}}` 在这里被静默丢掉，于是
+    # num_ctx 退回 ollama 默认的 4096，agentloop 的 4.7k 提示词全部
+    # 400 超长 —— 而日志里明明打印着 num_ctx=32768，极难看出问题。
+    _summary_extra = dict(get_stage_config("summary").get("extra") or {})
+    _summary_extra["max_tokens"] = args.max_tokens
+    override_stage("summary", extra=_summary_extra)
     _CUR_MAX_TOKENS = args.max_tokens
     print(f"[eval] summary max_tokens={args.max_tokens}（仅评测用，"
           f"生产配置不变）")

@@ -206,6 +206,35 @@ def _ollama_kwargs(
     caller_options = dict(ex.pop("options", None) or {})
     options: dict[str, Any] = {"temperature": temperature}
     options.update(caller_options)      # 调用方显式传的优先
+
+    # OpenAI 平铺字段 → ollama 的 options 容器。
+    #
+    # ⚠️ 这是 `_openai_safe_extra()` 的**镜像**：那边把 ollama 专属字段
+    # （think/keep_alive/options）从发往 OpenAI 的请求里剔掉，这边把
+    # OpenAI 专属字段翻译成 ollama 认得的形式。缺了这一半，
+    # 「同一份评测配置切 provider」就只能单向工作。
+    #
+    # 实测踩到：评测脚本统一设 `extra={"max_tokens": 4000}`，切到本地
+    # ollama 后第一次调用就
+    #     TypeError: Client.chat() got an unexpected keyword argument 'max_tokens'
+    # 而这**恰好发生在复现论文关键数据点的那次跑批上**。
+    #
+    # 不做静默丢弃而是翻译：丢掉 max_tokens 会让本地模型按默认长度
+    # 生成，与远端模型的 4000 预算不可比 —— 跨模型对比里混进一个
+    # 与模型无关的变量，正是这轮反复栽跟头的地方。
+    _OPENAI_TO_OLLAMA = {
+        "max_tokens": "num_predict",
+        "top_p": "top_p",
+        "stop": "stop",
+        "seed": "seed",
+        "presence_penalty": "presence_penalty",
+        "frequency_penalty": "frequency_penalty",
+    }
+    for src_key, dst_key in _OPENAI_TO_OLLAMA.items():
+        if src_key in ex:
+            val = ex.pop(src_key)
+            options.setdefault(dst_key, val)   # 已显式给过 options 的不覆盖
+
     return {
         "model": model,
         "messages": messages,
