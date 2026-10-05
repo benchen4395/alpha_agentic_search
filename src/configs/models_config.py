@@ -106,6 +106,9 @@ LLM_STREAM_TIMEOUT_SEC: float = float(os.getenv("LLM_STREAM_TIMEOUT_SEC", "180")
 # 取 1 是折中：既保留一次机会兜住偶发网络抖动（本项目实测遇到过
 # APIConnectionError: nodename nor servname provided），
 # 又把最坏耗时限制在 2×timeout。
+# 环境变量 `LLM_MAX_RETRIES` 可覆盖；长时间批量评测建议抬到 3~4
+# （见 `evals/run_multimodel.sh` 里的说明：那里的瓶颈是**可用性**
+# 而不是单题延迟，取 1 会让偶发抖动直接判死整道题）。
 LLM_MAX_RETRIES: int = int(os.getenv("LLM_MAX_RETRIES", "1"))
 
 # ════════════════════════════════════════════════════════════════════════

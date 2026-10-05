@@ -72,6 +72,29 @@ fi
 export LLM_RPM_LIMIT="${LLM_RPM_LIMIT:-25}"
 export PYTHONUNBUFFERED=1          # 强制行缓冲，否则进度看不见
 
+# ════════════════════════════════════════════════════════════════════════
+# 网络抖动的韧性：重试次数 + 熔断阈值
+# ════════════════════════════════════════════════════════════════════════
+# 【踩坑记录 —— 8 次熔断，20 小时只推进 5 道题】
+# 这台机器的网络是**间歇性抖动**，不是干净地断掉：探活 12 次全通
+# （1.4~11.3s），但评测跑着就会零星冒 APIConnectionError。
+#
+# 默认 `LLM_MAX_RETRIES=1` 在这种网络下是灾难：
+#   一次瞬时抖动 → 这道题直接判故障 → 连续 12 道都踩中就触发熔断
+#   → 编排器进入探活等待，而探活此刻往往是**通的**，于是等 5 分钟
+#   就重跑，跑几题又踩中，再熔断…… 实测 8 次熔断、45 次连接错误，
+#   累计空等 2 小时以上，而真正的"断网"一次都没发生。
+#
+# 两处一起调才有用：
+#   1) 重试 1 → 4：把瞬时抖动吸收在**单次调用**层面，不让它升级成
+#      "这道题故障"。SDK 退避是指数的，4 次重试最坏约 2×timeout。
+#   2) 熔断 12 → 40：熔断的本意是识别"余额耗尽/鉴权失效"这类**不会
+#      自愈**的故障。阈值取 12 在抖动网络下会被零星失败反复误触 ——
+#      而误触的代价（空等 30~40 分钟）远大于晚一点熔断。
+#      真·不可自愈的故障会连续失败成百上千次，40 一样拦得住。
+export LLM_MAX_RETRIES="${LLM_MAX_RETRIES:-4}"
+export EVAL_FAIL_FAST_N="${EVAL_FAIL_FAST_N:-40}"
+
 # ⚠️ 超时必须放宽：推理模型在难题上会写一万多字思维链，90s 不够。
 #
 # 【踩坑记录 —— 这里曾经诊断错过一次】首轮跑出两条 `⬛空`，耗时
@@ -227,23 +250,37 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
     echo "[hold] $m 触发熔断（基建故障），等网络恢复后重跑同一模型"
     local waited=0
     while : ; do
+      # 探活必须**自带重试**。上一版用 `max_retries=0` 单发探测，在
+      # 间歇抖动的网络下一次失败就要再睡 5 分钟 —— 实测出现过"探活
+      # 报告等了 40 分钟"而人工连测 12 次全通的情况：不是网络没恢复，
+      # 是探活自己被抖动打中了。3 次机会 + 轮询间隔缩到 60s，
+      # 把误判的代价从几十分钟压到一分钟级。
       if "$PY" - <<'PROBE' >/dev/null 2>&1
-import os
+import os, time
 from openai import OpenAI
 cli = OpenAI(base_url=os.environ.get("TOKENVERSE_BASE_URL",
                                      "https://INTERNAL_GATEWAY_REDACTED"),
              api_key=os.environ["TOKENVERSE_API_KEY"],
              timeout=30, max_retries=0)
-cli.chat.completions.create(model="deepseek-v4-pro",
-                            messages=[{"role": "user", "content": "ok"}],
-                            max_tokens=4)
+for i in range(3):
+    try:
+        cli.chat.completions.create(model="deepseek-v4-pro",
+                                    messages=[{"role": "user", "content": "ok"}],
+                                    max_tokens=4)
+        raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        if i < 2:
+            time.sleep(5)
+raise SystemExit(1)
 PROBE
       then
         echo "[hold] $m 网络已恢复（等待 ${waited} 分钟），重跑"
         break
       fi
-      sleep 300
-      waited=$(( waited + 5 ))
+      sleep 60
+      waited=$(( waited + 1 ))
     done
   done
 }
