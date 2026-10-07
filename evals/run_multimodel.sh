@@ -180,6 +180,49 @@ MODELS=(
 # 但本地跑次必须**独占**。
 JOBS="${JOBS:-2}"
 
+# ════════════════════════════════════════════════════════════════════════
+# 单例锁：同一时刻只允许一个编排器实例
+# ════════════════════════════════════════════════════════════════════════
+# 【踩坑记录 —— 三个编排器嵌套死锁】实测进程树里出现过：
+#     68835 bash run_multimodel.sh            （父）
+#     36007 caffeinate -i -s bash run_multimodel.sh  （子）
+#     36202 bash run_multimodel.sh            （子）
+# 三个实例各自 `wait` 自己那批已经死透的子进程，互相谁也不退出，
+# 整个实验静默停摆 23 小时 —— 日志时间戳还在动，看起来一切正常。
+#
+# 成因是重复拉起：看到"没进展"就手工再跑一次，而旧实例并没有真的死。
+# 用 PID 文件 + `kill -0` 存活校验兜住：陈旧锁（进程已不在）自动接管，
+# 活锁则直接拒绝启动并打印正在运行的 PID，避免又叠一层。
+LOCK_FILE="$OUT_DIR/.orchestrator.pid"
+if [ -f "$LOCK_FILE" ]; then
+  old_pid=$(cat "$LOCK_FILE" 2>/dev/null || echo "")
+  if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    echo "[lock] 已有编排器在运行（PID=$old_pid），本次启动中止。"
+    echo "       如确认它已失效：kill $old_pid && rm $LOCK_FILE"
+    exit 1
+  fi
+  echo "[lock] 发现陈旧锁（PID=$old_pid 已不存在），接管。"
+fi
+echo $ > "$LOCK_FILE"
+# 退出时清理锁，无论正常结束还是被 Ctrl-C / kill 打断。
+trap 'rm -f "$LOCK_FILE"' EXIT INT TERM
+
+# ════════════════════════════════════════════════════════════════════════
+# 文件名规范化：必须与手工启动时保持一致
+# ════════════════════════════════════════════════════════════════════════
+# 【踩坑记录 —— 同一模型的数据被劈成两个文件】编排器原本只替换斜杠
+# （`${m//\//_}`），于是 `deepseek-v4.1-flash` 原样保留点和横线；而手工
+# 补跑时用了 `tr '.-' '_'`，写成了 `deepseek_v4_1_flash`。两边各写一个
+# 文件，各自都"行数不足"，于是各自都在断点续跑，谁也到不了 464 行：
+#     gaia_deepseek-v4.1-flash_x2.json   254 行
+#     gaia_deepseek_v4_1_flash_x2.json   173 行
+# 合并去重后其实只有 254 个独立 (cid,arm,rep) —— 173 行几乎全是白跑。
+#
+# 统一成一个函数，`--tag` 也用它，保证 文件名 / tag / 报表分组 三者同源。
+safe_name() {
+  echo "$1" | tr '/.:' '---'
+}
+
 echo "════════════════════════════════════════════════════════════════"
 echo " 跨模型验证实验"
 echo "   模型数  : ${#MODELS[@]}"
@@ -188,13 +231,15 @@ echo "   题数    : $LIMIT (GAIA levels=$LEVELS)"
 echo "   臂      : $ARMS"
 echo "   重复轮  : $REPEAT"
 echo "   RPM节流 : $LLM_RPM_LIMIT"
+echo "   锁文件  : $LOCK_FILE (PID=$)"
 echo "   开始    : $(date '+%F %T')"
 echo "════════════════════════════════════════════════════════════════"
 
 # 单模型的完整执行流程（含熔断等待重试），放进函数以便后台并发调用。
 run_model() {
   local m="$1"
-  local safe="${m//\//_}"
+  local safe
+  safe="$(safe_name "$m")"
   local out="$OUT_DIR/gaia_${safe}_x${REPEAT}.json"
   local log="$LOG_DIR/${safe}_x${REPEAT}.log"
   local want=$(( LIMIT * 2 * REPEAT ))
@@ -217,9 +262,14 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
   fi
 
   local attempt=0
-  while : ; do
+  # 尝试次数上限。熔断/停滞都走 `continue` 回到循环开头，没有上限的话
+  # 一个持续故障的模型会把整条流水线钉死在这儿（JOBS=2，占住一个槽位
+  # 就等于砍掉一半产能）。断点续跑保证每次重试都从上次的进度接着走，
+  # 所以给 20 次足够走完全程；真的 20 次还不行，就该人工介入了。
+  local max_attempts="${MAX_ATTEMPTS:-20}"
+  while [ "$attempt" -lt "$max_attempts" ]; do
     attempt=$(( attempt + 1 ))
-    echo "[run ] $m 第 ${attempt} 次尝试 ($(date '+%F %T'))"
+    echo "[run ] $m 第 ${attempt}/${max_attempts} 次尝试 ($(date '+%F %T'))"
 
     # ⚠️ `$rc` 后面必须跟 ASCII 空格。上一版写成 `退出码 $rc（熔断）`，
     # bash 会把全角括号的多字节并进变量名，在 `set -u` 下炸成
@@ -228,10 +278,55 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
     "$PY" evals/run_multihop_eval.py \
           --dataset gaia --limit "$LIMIT" --levels "$LEVELS" \
           --arms "$ARMS" --repeat "$REPEAT" \
-          --model "$m" --tag "$m" --out "$out" \
-          >> "$log" 2>&1
+          --model "$m" --tag "$safe" --out "$out" \
+          >> "$log" 2>&1 &
+    local pid=$!
+
+    # ────────────────────────────────────────────────────────────────
+    # 停滞看门狗：进程还活着但日志不再增长，照样算死
+    # ────────────────────────────────────────────────────────────────
+    # 【踩坑记录 —— 三个模型"活着"空耗 23 小时】deepseek-v4.1-flash /
+    # glm-5.3 / kimi-k3 启动后都停在
+    #     [wiki] loading chunk meta ...
+    # 这一行，不抛异常、不退出、`kill -0` 还报活着。编排器在 `wait` 上
+    # 无限期挂着，日志时间戳也不再变 —— 从外面看就是"正在运行"。
+    #
+    # 所以不能只看进程存活，必须看**有没有产出**。这里用日志行数做心跳：
+    # 超过 STALL_MIN 分钟没有新行就判定停滞、杀掉、按熔断走重试。
+    #
+    # 阈值取 30 分钟：单题最慢实测约 5 分钟（agentloop + 300s 超时 +
+    # 4 次重试），留 6 倍余量，不会误杀真在算的慢题。
+    local stall_min="${STALL_MIN:-30}"
+    local last_lines=0
+    local idle=0
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 60
+      local now_lines
+      now_lines=$(wc -l < "$log" 2>/dev/null || echo 0)
+      if [ "$now_lines" -gt "$last_lines" ]; then
+        last_lines="$now_lines"
+        idle=0
+      else
+        idle=$(( idle + 1 ))
+        if [ "$idle" -ge "$stall_min" ]; then
+          echo "[stall] $m 日志 ${stall_min} 分钟无新增（PID=$pid），判定停滞并终止"
+          kill -9 "$pid" 2>/dev/null
+          sleep 2
+          break
+        fi
+      fi
+    done
+    wait "$pid" 2>/dev/null
     local rc=$?
     set -e
+
+    # 被看门狗杀掉时 rc=137，会落到下面的 `rc >= 128` 分支。那个分支原本
+    # 直接放弃该模型（因为 OOM 重试也是白搭），但停滞是**可重试**的，
+    # 所以这里把两者区分开：idle 达阈值说明是看门狗动的手。
+    if [ "$idle" -ge "$stall_min" ]; then
+      echo "[stall] $m 停滞后重试（第 ${attempt} 次已终止）"
+      continue
+    fi
 
     if [ "$rc" -eq 0 ]; then
       echo "[done] $m -> $out ($(date '+%F %T'))"
@@ -294,6 +389,10 @@ PROBE
       waited=$(( waited + 1 ))
     done
   done
+
+  # 走到这里说明用尽了 max_attempts 次机会仍未跑完。
+  echo "[give] $m 已尝试 ${attempt} 次仍未完成，放弃（避免占死并发槽位）"
+  return 0
 }
 
 # 并发调度：维持最多 $JOBS 个模型同时在跑。
