@@ -197,13 +197,13 @@ LOCK_FILE="$OUT_DIR/.orchestrator.pid"
 if [ -f "$LOCK_FILE" ]; then
   old_pid=$(cat "$LOCK_FILE" 2>/dev/null || echo "")
   if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-    echo "[lock] 已有编排器在运行（PID=$old_pid），本次启动中止。"
+    echo "[lock] 已有编排器在运行（PID=${old_pid}），本次启动中止。"
     echo "       如确认它已失效：kill $old_pid && rm $LOCK_FILE"
     exit 1
   fi
-  echo "[lock] 发现陈旧锁（PID=$old_pid 已不存在），接管。"
+  echo "[lock] 发现陈旧锁（PID=${old_pid} 已不存在），接管。"
 fi
-echo $ > "$LOCK_FILE"
+echo $$ > "$LOCK_FILE"
 # 退出时清理锁，无论正常结束还是被 Ctrl-C / kill 打断。
 trap 'rm -f "$LOCK_FILE"' EXIT INT TERM
 
@@ -231,7 +231,7 @@ echo "   题数    : $LIMIT (GAIA levels=$LEVELS)"
 echo "   臂      : $ARMS"
 echo "   重复轮  : $REPEAT"
 echo "   RPM节流 : $LLM_RPM_LIMIT"
-echo "   锁文件  : $LOCK_FILE (PID=$)"
+echo "   锁文件  : $LOCK_FILE (PID=$$)"
 echo "   开始    : $(date '+%F %T')"
 echo "════════════════════════════════════════════════════════════════"
 
@@ -309,7 +309,7 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
       else
         idle=$(( idle + 1 ))
         if [ "$idle" -ge "$stall_min" ]; then
-          echo "[stall] $m 日志 ${stall_min} 分钟无新增（PID=$pid），判定停滞并终止"
+          echo "[stall] $m 日志 ${stall_min} 分钟无新增（PID=${pid}），判定停滞并终止"
           kill -9 "$pid" 2>/dev/null
           sleep 2
           break
@@ -337,7 +337,7 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
     # 这类死法在模型日志里**不留任何异常**，只是停在加载索引那一行，
     # 极易被误读成"卡住了"。必须显式点出来，否则排查会跑偏。
     if [ "$rc" -ge 128 ]; then
-      echo "[kill] $m 被信号 $(( rc - 128 )) 杀掉（rc=$rc）"
+      echo "[kill] $m 被信号 $(( rc - 128 )) 杀掉（rc=${rc}）"
       echo "       137=SIGKILL，几乎总是内存不足：每进程要独占 2.4GB"
       echo "       FAISS 索引 + 约 1.5GB embedder。把 JOBS 调小再试。"
       return 0
