@@ -282,28 +282,52 @@ _OLLAMA_ONLY_KEYS: frozenset[str] = frozenset({"think", "keep_alive", "options"}
 # ════════════════════════════════════════════════════════════════════════
 # 不接受自定义 temperature 的模型
 # ════════════════════════════════════════════════════════════════════════
-# 【踩坑记录 —— claude-opus-5 连续 31 题全故障】跨模型评测刚把
-# claude-opus-5 排进去，27 行产出**全是** BadRequestError：
+# 【踩坑记录 —— 同一个 400 连吃两次，共 831 行垃圾产出】
+#
+# 第一次：claude-opus-5，31 行全故障
 #     400 `temperature` is deprecated for this model.
-# 实测：temperature=0.0 → 400；temperature=1.0 → OK；不传 → OK。
+# 第二次：gpt-5.6-terra，800 行全故障（重试 20 次后放弃）
+#     400 Unsupported parameter: 'temperature' is not supported ...
 #
-# ⚠️ 这类故障最危险的地方在于它**长得像真结果**：文件非空、报表照常
-# 生成、准确率 0/27，很容易被读成"这个模型不行"。而且它只在某些模型
-# 上触发，跨模型对比里就变成了一个与模型能力无关的混淆变量。
+# ⚠️ 这是本轮第五个「故障长得像真结果」的缺陷：文件非空、报表照常
+# 生成、准确率 0/800，很容易被读成"这个模型不行"。而且它只在部分
+# 模型上触发，跨模型对比里就成了与模型能力无关的混淆变量。
 #
-# 不写死 1.0 而是**整个参数不传**：传 1.0 等于偷偷把这些模型的采样
-# 温度改掉（路由类 stage 本来要 0.0 求确定性），而不传则由服务端用
-# 它自己的默认值，语义上更诚实 —— 我们本来就无权为这些模型选温度。
-#
-# 与 `_openai_safe_extra()` 是同一类设计：**参数与模型能力的耦合**
-# 必须在客户端兜住，不能要求每个调用方都记住"哪个模型不吃哪个参数"。
+# ⚠️⚠️ 第一次我用了**硬编码名单**，立刻就吃了第二次亏 —— 名单本质上
+# 是在猜"哪些模型不吃这个参数"，而服务方随时会加新模型、改措辞
+# （deprecated / not supported / unsupported parameter…），猜不完。
+# 所以这里改成**自愈**：不猜名单，而是捕获该错误、去掉参数、重试一次。
+# 名单保留只为省掉一次多余往返，正确性不依赖它。
 _NO_TEMPERATURE_MODELS: tuple[str, ...] = (
     "claude-opus-5",
+    "gpt-5.6-terra",
+)
+
+# 服务端拒绝 temperature 时的措辞（实测两种，大小写不一）
+_TEMPERATURE_REJECT_MARKS: tuple[str, ...] = (
+    "temperature` is deprecated",
+    "temperature' is deprecated",
+    "temperature` is not supported",
+    "temperature' is not supported",
+    "unsupported parameter: 'temperature'",
 )
 
 
+def _is_temperature_rejection(err: Exception) -> bool:
+    """判断 400 是否因为服务端不接受 temperature。"""
+    msg = str(err).lower()
+    if "temperature" not in msg:
+        return False
+    return any(mark in msg for mark in _TEMPERATURE_REJECT_MARKS)
+
+
 def _temperature_kwargs(model: str, temperature: float) -> dict[str, Any]:
-    """返回 `{"temperature": x}` 或 `{}`（该模型不接受自定义温度时）。"""
+    """返回 `{"temperature": x}` 或 `{}`（该模型不接受自定义温度时）。
+
+    名单只用来**省掉一次必然失败的往返**；真正兜底的是 `_do()` 里的
+    自愈重试（见 `_is_temperature_rejection`）。所以名单不全也不会
+    造成故障。
+    """
     if any(m in model for m in _NO_TEMPERATURE_MODELS):
         return {}
     return {"temperature": temperature}
@@ -433,17 +457,36 @@ def _call_openai(
         _RATE_LIMITER.acquire(LLM_RPM_LIMIT)
         kw = {**safe_extra, **overrides}
         cli = _retry_client() if overrides else client
-        return cli.chat.completions.create(
-            model=model,
-            messages=messages,
-            # ⚠️ 注意这里**不注入 keep_alive**：它是 ollama 私有参数，
-            # OpenAI 兼容端点收到未知字段会直接 400。远端服务的模型常驻
-            # 由服务方保证，客户端无需也无权干预。
-            # 同理，配置里可能残留的 think/options 也必须先剔除，
-            # 否则切 provider 时会报 unexpected keyword argument。
-            **_temperature_kwargs(model, temperature),
-            **kw,
-        )
+        # ⚠️ 注意这里**不注入 keep_alive**：它是 ollama 私有参数，
+        # OpenAI 兼容端点收到未知字段会直接 400。远端服务的模型常驻
+        # 由服务方保证，客户端无需也无权干预。
+        # 同理，配置里可能残留的 think/options 也必须先剔除，
+        # 否则切 provider 时会报 unexpected keyword argument。
+        temp_kw = _temperature_kwargs(model, temperature)
+        try:
+            return cli.chat.completions.create(
+                model=model,
+                messages=messages,
+                **temp_kw,
+                **kw,
+            )
+        except Exception as e:
+            # 自愈：服务端说它不吃 temperature，那就去掉重发一次。
+            #
+            # 【踩坑记录 —— 硬编码名单连吃两次亏】第一次给 claude-opus-5
+            # 加了名单，第二次 gpt-5.6-terra 又以另一句措辞
+            # （Unsupported parameter / not supported）撞上来，800 行全废。
+            # 名单是在猜服务方的行为，而服务方会加模型、改措辞，猜不完。
+            # 所以正确性不靠名单，靠这里：捕获 → 去参 → 重试。
+            if not temp_kw or not _is_temperature_rejection(e):
+                raise
+            print(f"[llm_client] ℹ️ {model} 不接受 temperature，"
+                  f"自动去掉该参数重发（原错误：{str(e)[:80]}）")
+            return cli.chat.completions.create(
+                model=model,
+                messages=messages,
+                **kw,
+            )
 
     resp = _call_with_rate_retry(_do, what=model)
     content, reason = _extract(resp)
@@ -655,14 +698,27 @@ def _stream_openai(
     timeout, extra = _resolve_timeout(extra, LLM_STREAM_TIMEOUT_SEC)
     client = OpenAI(api_key=api_key or "dummy", base_url=base_url,
                     timeout=timeout, max_retries=LLM_MAX_RETRIES)
-    stream = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        **_temperature_kwargs(model, temperature),
-        stream=True,
-        # 同 _call_openai：剔除 ollama 专属参数（think/keep_alive/options）
-        **_openai_safe_extra(extra),
-    )
+    # 与 _call_openai 一致：自愈、不猜名单（见 _is_temperature_rejection）
+    _temp_kw = _temperature_kwargs(model, temperature)
+    try:
+        stream = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            **_temp_kw,
+            stream=True,
+            # 同 _call_openai：剔除 ollama 专属参数（think/keep_alive/options）
+            **_openai_safe_extra(extra),
+        )
+    except Exception as e:
+        if not _temp_kw or not _is_temperature_rejection(e):
+            raise
+        print(f"[llm_client] ℹ️ {model} 不接受 temperature，自动去掉该参数重发（流式）")
+        stream = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            stream=True,
+            **_openai_safe_extra(extra),
+        )
     for chunk in stream:
         # chunk.choices 偶尔为空（首/末帧）；安全访问
         if not getattr(chunk, "choices", None):
