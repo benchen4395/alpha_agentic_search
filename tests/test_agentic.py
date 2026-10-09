@@ -863,6 +863,53 @@ class TestEmptyContentRetry:
         assert out == ""
         assert len(calls) == 1, "stop 不该重试"
 
+    def test_stop_with_empty_and_no_reasoning_retries_once(self, monkeypatch):
+        """finish_reason='stop'、content 空、**思维链也空** → 随机空响应。
+
+        【与上一个用例的区别，以及为什么必须两个都留】
+        上一个用例是 reasoning_tokens=7106：模型想过几千 token 之后
+        选择不输出，那是确定性拒答，重试纯属白烧调用。
+        这一个是 reasoning_tokens=0：连思维链都没有，是网关/模型的
+        随机空响应。
+
+        这个区分是从真实故障里挖出来的：claude-opus-5 在跨模型评测里
+        agentloop 臂出现 35/231 (15.2%) 空答案、baseline 只有 0.9%，
+        且 15 次日志里思维链长度全是 0 字，同一道题 rep1 空 rep2 正常
+        （GAIA-009/008/124/085）—— 确定性拒答不会只在一半重复里发生。
+        空答案被判答错，于是 pooled p 被压到 0.0232（"显著"），剔除
+        空答案后回到 0.1837（不显著）。整个结论都是这个缺陷造出来的。
+        """
+        from src.core import llm_client as mod
+        calls = []
+
+        class _Comp:
+            def create(self, **kw):
+                calls.append(kw.get("max_tokens"))
+                # 第一次空，第二次正常 —— 模拟随机抖动
+                if len(calls) == 1:
+                    return TestEmptyContentRetry._fake_resp(
+                        "", "stop", reasoning=0)
+                return TestEmptyContentRetry._fake_resp("救回的答案")
+
+        class _Chat:
+            completions = _Comp()
+
+        class _Client:
+            chat = _Chat()
+
+        import sys, types
+        fake = types.ModuleType("openai")
+        fake.OpenAI = lambda **kw: _Client()
+        monkeypatch.setitem(sys.modules, "openai", fake)
+
+        out = mod._call_openai(
+            model="m", messages=[{"role": "user", "content": "q"}],
+            temperature=0.0, extra={"max_tokens": 600},
+            base_url="http://x", api_key_env="",
+        )
+        assert out == "救回的答案", "空响应应被原样重发救回"
+        assert calls == [600, 600], f"应恰好重发一次且不放大预算，实际 {calls}"
+
     def test_normal_content_passes_through(self, monkeypatch):
         """正常返回不受影响 —— 补救逻辑不能有副作用。"""
         from src.core import llm_client as mod

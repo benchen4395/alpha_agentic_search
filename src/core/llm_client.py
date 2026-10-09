@@ -355,6 +355,22 @@ def _append_curb_hint(messages: list[dict]) -> list[dict]:
     return out
 
 
+def _reasoning_tokens(resp: Any) -> int:
+    """取 `usage.completion_tokens_details.reasoning_tokens`（没有则 0）。
+
+    ⚠️ 判断"模型有没有思考过"必须**同时**看两处：
+      - `message.reasoning_content`：思维链正文（部分网关返回）
+      - `usage...reasoning_tokens` ：思维链 token 数（标准字段）
+    只看前者会漏判：有网关只报 token 数、不回传正文，此时
+    `reasoning_content` 为空但模型其实想了几千 token。漏判的后果是
+    把"想过才拒答"误当成"随机空响应"去重发，白烧调用。
+    """
+    try:
+        return int(resp.usage.completion_tokens_details.reasoning_tokens or 0)
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
 def _extract(resp: Any) -> tuple[str, str]:
     """从 OpenAI 兼容响应里取出 (content, reasoning_content)。
 
@@ -493,18 +509,60 @@ def _call_openai(
     if content:
         return content
 
-    # 只在**确认是预算截断**时补救。`finish_reason='stop'` 而 content 为空
-    # 是模型主动选择不输出（实测见过 reasoning_tokens=7106 后仍返回空），
-    # 那不是预算问题，补救只会白烧调用 —— 而每次多余调用都要占 RPM 配额，
-    # 在 25 RPM 的闸门下会直接拖慢整轮评测。
     finish = ""
     try:
         finish = getattr(resp.choices[0], "finish_reason", "") or ""
     except (AttributeError, IndexError):
         pass
+
+    # ════════════════════════════════════════════════════════════════════
+    # finish_reason='stop' 且 content 与思维链**都空** → 原样重发一次
+    # ════════════════════════════════════════════════════════════════════
+    # 【踩坑记录 —— 35 个空答案凭空造出"loop 有害"的显著结论】
+    # claude-opus-5 跨模型评测里 agentloop 臂出现 35/231 (15.2%) 空答案，
+    # baseline 只有 2/231 (0.9%)。空答案在评测里被判**答错**，于是
+    # net 被压到 -11；剔除后 net=0，而 pooled p 从 0.0232（显著）回到
+    # 0.1837（不显著）—— 整个"显著"结论都是这个缺陷造出来的。
+    #
+    # 【为什么原来漏了】这 37 次空答案的 finish_reason **全是 'stop'**，
+    # 旧逻辑在这里直接 return ""，理由是"stop+空是模型主动不输出"。
+    #
+    # 【区分依据：思维链长度】那条理由只对"想过但拒答"成立：
+    #     reasoning=7106, content=0  → 真的权衡过后选择不输出，重试无用
+    #     reasoning=0,    content=0  → 连思维链都没有，是**空响应**
+    # 实测 claude-opus-5 的 15 次空答案里思维链长度全是 **0 字**，且
+    #     同一道题 rep1 空、rep2 正常（GAIA-009 / 008 / 124 / 085）
+    # —— 确定性拒答不会只在一半的重复里发生，这是随机抖动。
+    #
+    # 所以把闸门从 `finish != 'length'` 细化成「还要看思维链空不空」，
+    # 既救回了抖动，也保留了"想过才拒答时不白烧调用"的原意。
+    #
+    # 【为什么用原样重发而不是关思维链】关思维链是给"思维链吃光预算"
+    # 用的（finish='length'），用在这里属于下错药：它会改变模型的推理
+    # 行为，让该题与其他题不可比。随机抖动最便宜的解法就是再发一次。
+    if finish == "stop" and not reason and _reasoning_tokens(resp) == 0:
+        print(f"[llm_client] ⚠️ {model} 返回空内容（finish_reason='stop'，"
+              f"思维链也为空）—— 疑似随机空响应，原样重发一次")
+        try:
+            resp_r = _call_with_rate_retry(_do, what=f"{model}(retry-blank)")
+            content_r, _ = _extract(resp_r)
+            if content_r:
+                print(f"[llm_client] ✓ {model} 空答案已由「原样重发」救回")
+                return content_r
+        except Exception as e:      # noqa: BLE001
+            print(f"[llm_client] ⚠️ {model} 原样重发失败："
+                  f"{type(e).__name__}: {str(e)[:80]}")
+        print(f"[llm_client] ⚠️ {model} 重发后仍为空，放弃")
+        return ""
+
+    # 只在**确认是预算截断**时走下面的三级补救。
+    # `stop` + 有思维链 = 模型想过之后主动不输出（实测 reasoning_tokens
+    # =7106），补救只会白烧调用 —— 每次多余调用都占 RPM 配额，在 25 RPM
+    # 的闸门下会直接拖慢整轮评测。
     if finish != "length":
         print(f"[llm_client] ⚠️ {model} 返回空内容"
-              f"（finish_reason={finish!r}）—— 非预算截断，不补救")
+              f"（finish_reason={finish!r}，思维链 {len(reason)} 字）"
+              f"—— 非预算截断，不补救")
         return ""
 
     # ════════════════════════════════════════════════════════════════════
