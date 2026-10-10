@@ -47,23 +47,45 @@ for v in CLAUDE_BC_API_KEY TOKENVERSE_API_KEY TAVILY_API_KEY SERPER_API_KEY IQS_
 done
 
 # ════════════════════════════════════════════════════════════════════════
-# API key 选择：**必须用 CLAUDE_BC_API_KEY**
+# API key 选择：**运行时逐模型探活**，不能靠"上次哪把更好用"
 # ════════════════════════════════════════════════════════════════════════
-# 旧的 `TOKENVERSE_API_KEY` 是「体验版」，对闭源模型一律 403
-# （claude-opus-5 / claude-sonnet-5 / claude-opus-4.8 / gpt-5.6-terra /
-# gpt-5.5）。实测用户新申请的 `CLAUDE_BC_API_KEY` 把这 10 个模型**全覆盖**
-# 了，包括原本就能用的开源模型 —— 所以整轮统一用它，不需要按模型换 key。
+# 【踩坑记录 —— 一行无条件覆盖，攒出 94 行伪造成绩的废数据】
+# 这里原本是：
+#     if [ -n "${CLAUDE_BC_API_KEY:-}" ]; then
+#       export TOKENVERSE_API_KEY="$CLAUDE_BC_API_KEY"
+#     fi
+# 写的时候是对的：`CLAUDE_BC_API_KEY` 当时是唯一能打闭源模型的 key。
+# 但额度是**按月**计的，耗尽后（本次 100003/100000，2026-11-01 才重置）
+# 这个覆盖会把**还能用的** TOKENVERSE_API_KEY 换成**已经死的**那把。
 #
-# ⚠️ 不要「闭源用新 key、开源用旧 key」地混用：TokenVerse 按 **account**
-# 计 RPM，两个 key 属于两个 account 就意味着两个独立的配额桶。混用会让
-# 不同模型实际处在不同的限流状态下，而限流强度会直接影响失败率 ——
-# 那等于在"跨模型对比"里混进了一个与模型无关的混淆变量。
-if [ -n "${CLAUDE_BC_API_KEY:-}" ]; then
-  export TOKENVERSE_API_KEY="$CLAUDE_BC_API_KEY"
+# 更要命的是它的失败形态：402 是**逐请求**返回的，脚本不崩、退出码是 0，
+# 于是每道题都被写成一行 `err=402` 的废数据继续跑完。实测后果：
+#     claude-opus-5   54 行废数据（有效 206/260）
+#     kimi-k3         40 行废数据（有效 0/40  ——  整个模型全废）
+# 这些行长得像真结果：文件非空、报表照常生成、准确率凭空掉一截。
+#
+# 【为什么不能再"整轮统一一把 key"】实测两把 key 的覆盖面是**交叉**的，
+# 不存在哪把更好：
+#     CLAUDE_BC_API_KEY   闭源 ✅ 开源 ✅   但额度已耗尽 → 全部打不通
+#     TOKENVERSE_API_KEY  闭源 ❌ 开源 ✅   体验版，闭源一律 403
+# 所以只能**按模型**选 key。原注释担心的"两个 account 两个配额桶会把
+# 限流强度混进跨模型对比"确实成立，但那是在两把 key 都活着时的权衡；
+# 现在只有一把能用，这个担心没有对象了。真要混用时须在报告里标注。
+#
+# 规则：key 的可用性必须**运行时实测**，而且"这把 key 能用吗"这个问题
+#       本身不完整 —— 必须问"这把 key 能打**这个模型**吗"。
+if [ -z "${TOKENVERSE_API_KEY:-}" ] && [ -z "${CLAUDE_BC_API_KEY:-}" ]; then
+  echo "❌ TOKENVERSE_API_KEY / CLAUDE_BC_API_KEY 都未设置"; exit 1
 fi
-if [ -z "${TOKENVERSE_API_KEY:-}" ]; then
-  echo "❌ TOKENVERSE_API_KEY 未设置"; exit 1
-fi
+
+# 逐模型探活，挑一把能打通它的 key。探不通就**跳过该模型**（返回 1），
+# 由调用方决定是跳过还是放弃 —— 关键是绝不能带着死 key 进去写废行。
+pick_key_for() {
+  local m="$1" name
+  name=$("$PY" evals/probe_key.py --model "$m" 2>/dev/null) || return 1
+  [ -n "$name" ] || return 1
+  echo "$name"
+}
 
 # 全局 RPM 节流：压在 30 的网关上限之下留出余量。
 # ⚠️ 不设这个值，agentloop（每题 7~9 次调用）撞 429 的概率是
@@ -266,6 +288,9 @@ run_model() {
   local log="$LOG_DIR/${safe}_x${REPEAT}.log"
   local want=$(( LIMIT * 2 * REPEAT ))
 
+  # ⚠️ 完成度检查必须排在 key 探活**之前**。反过来的话，一个已经跑完的
+  # 模型会因为"现在没 key 能打通"而被报成「跳过」—— 把**已完成**误报成
+  # **未完成**，下次看日志会以为还有活要干。
   if [ -s "$out" ]; then
     # ⚠️ 「文件非空」不等于「跑完了」。曾经因为只看这一条，把一份
     # 只有 25/464 行的中断产物当成了完成品直接 skip —— 那 25 行里还有
@@ -282,6 +307,18 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
     fi
     echo "[redo] $m 只有 ${rows}/${want} 行，断点续跑"
   fi
+
+  # ⚠️ 必须在开跑**之前**探活。402/403 不会让脚本崩，只会把每道题写成
+  # 一行 `err` 废数据跑完（实测 kimi-k3 就这样全废 40 行）。预检是唯一
+  # 能把"打不通"和"真跑完了"区分开的时机。
+  local keyname
+  if ! keyname="$(pick_key_for "$m")"; then
+    echo "[skey] $m 没有任何 key 能打通，跳过（不写废数据）"
+    return 0
+  fi
+  # 只在**本模型的子 shell** 里覆盖，不污染其他并发模型的环境。
+  export TOKENVERSE_API_KEY="${!keyname}"
+  echo "[akey] $m 使用 $keyname"
 
   local attempt=0
   # 尝试次数上限。熔断/停滞都走 `continue` 回到循环开头，没有上限的话
@@ -378,34 +415,26 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
     echo "[hold] $m 触发熔断（基建故障），等网络恢复后重跑同一模型"
     local waited=0
     while : ; do
-      # 探活必须**自带重试**。上一版用 `max_retries=0` 单发探测，在
-      # 间歇抖动的网络下一次失败就要再睡 5 分钟 —— 实测出现过"探活
-      # 报告等了 40 分钟"而人工连测 12 次全通的情况：不是网络没恢复，
-      # 是探活自己被抖动打中了。3 次机会 + 轮询间隔缩到 60s，
-      # 把误判的代价从几十分钟压到一分钟级。
-      if "$PY" - <<'PROBE' >/dev/null 2>&1
-import os, time
-from openai import OpenAI
-cli = OpenAI(base_url=os.environ.get("TOKENVERSE_BASE_URL",
-                                     "https://INTERNAL_GATEWAY_REDACTED"),
-             api_key=os.environ["TOKENVERSE_API_KEY"],
-             timeout=30, max_retries=0)
-for i in range(3):
-    try:
-        cli.chat.completions.create(model="deepseek-v4-pro",
-                                    messages=[{"role": "user", "content": "ok"}],
-                                    max_tokens=4)
-        raise SystemExit(0)
-    except SystemExit:
-        raise
-    except Exception:
-        if i < 2:
-            time.sleep(5)
-raise SystemExit(1)
-PROBE
-      then
-        echo "[hold] $m 网络已恢复（等待 ${waited} 分钟），重跑"
+      # ⚠️ 探活必须用**本模型**，不能用硬编码的 deepseek-v4-pro。
+      # 【踩坑记录】上一版探 deepseek-v4-pro + 固定 TOKENVERSE_API_KEY，
+      # 于是 claude-opus-5 的 key 额度耗尽时，探活打的是另一个模型、
+      # 报告"网络已恢复"，编排器立刻重跑 claude，再立刻全线 402 ——
+      # 循环往复，攒出 54 行废数据。探活的对象必须与实际要跑的一致。
+      #
+      # 探活自带重试（3 次）。上一版 `max_retries=0` 单发探测，在间歇
+      # 抖动的网络下一次失败就要再睡 5 分钟 —— 实测出现过"探活报告等了
+      # 40 分钟"而人工连测 12 次全通：不是网络没恢复，是探活自己被抖动
+      # 打中了。3 次机会 + 轮询间隔 60s，把误判代价压到分钟级。
+      if "$PY" evals/probe_key.py --check "$keyname" --model "$m" \
+             >/dev/null 2>&1; then
+        echo "[hold] $m 已恢复（等待 ${waited} 分钟），重跑"
         break
+      fi
+      # 额度耗尽**不会自愈**（按月重置）。再怎么等也没用，而每轮等待都
+      # 占着一个并发槽位。等满 30 分钟还不通就认栽，把槽位让给别的模型。
+      if [ "$waited" -ge 30 ]; then
+        echo "[hold] $m 等待 ${waited} 分钟仍打不通（额度耗尽不会自愈），放弃该模型"
+        return 0
       fi
       sleep 60
       waited=$(( waited + 1 ))

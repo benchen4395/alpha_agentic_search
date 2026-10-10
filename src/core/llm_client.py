@@ -552,6 +552,18 @@ def _call_openai(
         except Exception as e:      # noqa: BLE001
             print(f"[llm_client] ⚠️ {model} 原样重发失败："
                   f"{type(e).__name__}: {str(e)[:80]}")
+        # 重发仍空 → 说明不是随机抖动，而是该输入**确定性**触发空响应。
+        # 把 payload 落盘，否则只能靠猜。只写一次，避免刷爆磁盘。
+        dump = os.environ.get("BLANK_DUMP", "")
+        if dump and not os.path.exists(dump):
+            try:
+                import json as _json
+                with open(dump, "w", encoding="utf-8") as fh:
+                    _json.dump({"model": model, "messages": messages,
+                                "extra": safe_extra}, fh, ensure_ascii=False)
+                print(f"[llm_client] 📦 空答案 payload 已落盘：{dump}")
+            except Exception:       # noqa: BLE001
+                pass
         print(f"[llm_client] ⚠️ {model} 重发后仍为空，放弃")
         return ""
 

@@ -32,16 +32,32 @@ export PYTHONUNBUFFERED=1
 
 # 等远端实验收工。判据用"进程是否存在"而非"产出达标"：远端若因异常
 # 提前退出，产出不达标但内存已释放，用达标判断会永远等下去。
+#
+# ⚠️ 不要逐个枚举模型名。上一版把 8 个模型名写死在 pgrep 列表里，
+# 任何**没列进去**的模型（比如后来加的）都不会被等待，于是本地跑次会
+# 和它抢内存 —— 而抢内存的后果不是报错，是三路一起换页空转（实测
+# free 0.5GB / swap 31GB / CPU 全 0%，3 分钟进度零推进），看上去像
+# "在跑但很慢"，极难归因。
+# 改成等**进程类型**：编排器 + 任何远端评测进程。`--model ollama:` 是
+# 本地跑次的特征，必须排除，否则本脚本会等待自己、死锁。
 echo "[local] 等待远端实验结束…"
 waited=0
-while pgrep -f "run_multimodel.sh" >/dev/null 2>&1 \
-   || pgrep -f "model deepseek-v4-pro" >/dev/null 2>&1 \
-   || pgrep -f "model qwen3.8-max" >/dev/null 2>&1 \
-   || pgrep -f "model glm-5.3" >/dev/null 2>&1 \
-   || pgrep -f "model kimi-k3" >/dev/null 2>&1 \
-   || pgrep -f "model claude" >/dev/null 2>&1 \
-   || pgrep -f "model gpt-5" >/dev/null 2>&1 \
-   || pgrep -f "model deepseek-v4.1-flash" >/dev/null 2>&1; do
+remote_running() {
+  pgrep -f "run_multimodel.sh" >/dev/null 2>&1 && return 0
+  # 列出所有评测进程，滤掉本地（ollama:）的那些，还有剩的就说明远端在跑。
+  #
+  # ⚠️ 必须用 `ps`，不能用 `pgrep -af`。macOS 的 pgrep **没有 -a**，
+  # `-af` 会被当成 `-f` 处理，于是只输出一列 PID、不带命令行 ——
+  # 后面那个 `grep -v -- "--model ollama:"` 就永远匹配不到东西，
+  # 本地跑次会被算作"远端在跑"，脚本于是**等待自己**，永久死锁。
+  # 实测就是这样：3 个 PID 全数通过过滤器。
+  # `-o pid,command` 在 macOS / Linux 上行为一致。
+  ps -eo pid,command 2>/dev/null \
+    | grep "[r]un_multihop_eval" \
+    | grep -v -- "--model ollama:" | grep -q . && return 0
+  return 1
+}
+while remote_running; do
   sleep 300
   waited=$(( waited + 5 ))
   [ $(( waited % 120 )) -eq 0 ] && \
