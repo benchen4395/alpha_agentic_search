@@ -95,13 +95,40 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
     attempt=$(( attempt + 1 ))
     echo "[run ] $m 第 ${attempt} 次尝试 ($(date '+%F %T'))"
     set +e
+    # ⚠️ 必须显式 `< /dev/null` 把 stdin 接到空设备。
+    # 【踩坑记录 —— 两个模型在同一秒失败，零产出】实测日志只有 235 字节：
+    #     Fatal Python error: init_sys_streams:
+    #         can't initialize sys standard streams
+    #     OSError: [Errno 9] Bad file descriptor
+    # Python 在**初始化解释器**阶段就死了，连 `<no Python frame>` 都没有
+    # —— 评测代码一行都没执行到。退出码 1 被上面的 `rc != 2` 分支判成
+    # "模型自身异常，放弃"，于是两个模型瞬间全放弃、报告照常生成。
+    #
+    # 成因：本脚本用 `nohup ... &` 启动，fd 0 继承自启动它的终端；
+    # 那个终端早已关闭，于是 fd 0 成了**失效句柄**（不是干净的关闭 ——
+    # 干净关闭 Python 能容忍，实测 `0<&-` 正常运行）。Python 启动时要给
+    # `sys.stdin` 建对象，对失效 fd 调用会拿到 EBADF 而直接 fatal。
+    #
+    # 对照：远端编排器 `run_multimodel.sh` 跑了 36 小时没事 —— 它的
+    # 评测调用带了重定向，而这里没有。这是唯一的差别。
     "$PY" evals/run_multihop_eval.py \
           --dataset gaia --limit "$LIMIT" --levels "$LEVELS" \
           --arms "$ARMS" --repeat "$REPEAT" \
           --model "ollama:$m" --tag "$safe" --out "$out" \
-          >> "$log" 2>&1
+          < /dev/null >> "$log" 2>&1
     rc=$?
     set -e
+
+    # ⚠️ 退出码 1 且**零产出**几乎不可能是"模型自身异常"：真的模型问题
+    # 会先跑出若干行再失败。零产出说明进程根本没启动起来（解释器初始化
+    # 失败、依赖缺失、路径错），这类故障重试同样会失败，但必须**显式报
+    # 出来**，否则会被 `[warn] 放弃` 一行带过，看上去像"这模型不行"。
+    if [ "$rc" -ne 0 ] && [ ! -s "$out" ]; then
+      echo "[fail] $m 退出码 $rc 且零产出 —— 进程没启动起来，不是模型问题"
+      echo "       看 $log 的前 10 行（通常是解释器/依赖错误）"
+      head -10 "$log" 2>/dev/null | sed 's/^/       | /'
+      break
+    fi
 
     if [ "$rc" -eq 0 ]; then
       echo "[done] $m -> $out ($(date '+%F %T'))"; break
