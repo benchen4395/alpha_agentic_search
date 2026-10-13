@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 
 try:
     from openai import OpenAI
@@ -58,39 +59,74 @@ PROBE_MODEL = os.getenv("PROBE_KEY_MODEL", "claude-opus-5")
 TIMEOUT = 45.0
 
 
+# 只对 429（RPM 限流）值得重试。402 是**按月**计的、403 是权限、
+# 404 是名字写错，这三个重试多少次都是同一结果，纯属白等。
+#
+# 【踩坑记录 —— 探活自己没有重试，把秒级故障报成了永久故障】
+# 编排器的注释写着"探活自带重试（3 次）"，但这里实际是 `max_retries=0`，
+# 单发探一次就下结论。于是 claude-opus-5 触发熔断后，编排队列每 60s 探
+# 一次、每次都撞上 429、连撞 30 次，最后写下「额度耗尽不会自愈，放弃该
+# 模型」—— 而真实报错是 `429 Request was denied due to rpm limit`，
+# 实测 30 秒后就恢复了。整轮 claude 补跑因此被白白丢掉。
+#
+# 教训：**注释描述的是意图，不是行为**。注释说"有 3 次重试"不能替代
+# 代码里真的有 3 次重试。查证时以代码为准。
 def check(env_name: str, model: str = PROBE_MODEL) -> tuple[bool, str]:
-    """返回 (是否可用, 说明)。"""
+    """返回 (是否可用, 说明)。对 429 内置退避重试，其余失败立刻返回。"""
     key = os.getenv(env_name, "")
     if not key:
         return False, "未设置"
     cli = OpenAI(base_url=BASE_URL, api_key=key,
                  timeout=TIMEOUT, max_retries=0)
-    try:
-        r = cli.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": "hi"}],
-            max_tokens=8,
-        )
-        txt = (r.choices[0].message.content or "").strip()
-        return True, f"OK（返回 {txt[:20]!r}）"
-    except Exception as e:  # noqa: BLE001
-        msg = str(e)
-        # 必须把失败原因**分类**，不能只打原文。三种失败的处置完全不同：
-        #   402 额度耗尽      → 等重置，或换 key
-        #   403 体验版打闭源  → 这把 key 永远打不通这个模型，换 key 或弃该模型
-        #   404 模型名不存在  → 是**我写错了名字**，不是 key 的问题
-        # 上一版只打 msg[:120]，于是 403 被读成"充值没到账"，白问了一轮人。
-        if "402" in msg:
-            why = "额度耗尽"
-        elif "闭源" in msg:
-            why = "key 等级不足（体验版不支持闭源模型）"
-        elif "403" in msg:
-            why = "无权限（403）"
-        elif "404" in msg:
-            why = "模型名不存在（404）—— 检查拼写，不是 key 的问题"
-        else:
-            why = msg[:90]
-        return False, why
+    # 退避序列 1s → 3s → 8s，合计 ~12s。RPM 是滚动窗口，十几秒足够
+    # 让新窗口打开。不再拉长：探活要回答的是"现在能不能用"。
+    delays = (0.0, 1.0, 3.0, 8.0)
+    msg = ""
+    for i, delay in enumerate(delays):
+        if delay:
+            time.sleep(delay)
+        try:
+            r = cli.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=8,
+            )
+            txt = (r.choices[0].message.content or "").strip()
+            return True, f"OK（返回 {txt[:20]!r}）"
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if i == len(delays) - 1 or not _retryable(msg):
+                break
+    return False, classify(msg)
+
+
+def _retryable(msg: str) -> bool:
+    """只有 429 值得重试。"""
+    return "429" in msg or "rpm limit" in msg.lower()
+
+
+def classify(msg: str) -> str:
+    """把失败原因**分类**，不能只打原文。四种失败的处置完全不同：
+       429 RPM 限流      → **秒级自愈**，退避重试即可，绝不能当故障放弃
+       402 额度耗尽      → 按月重置，**不会自愈**，等下去毫无意义
+       403 体验版打闭源  → 这把 key 永远打不通这个模型，换 key 或弃该模型
+       404 模型名不存在  → 是**我写错了名字**，不是 key 的问题
+    上一版只打 msg[:120]，于是 403 被读成"充值没到账"，白问了一轮人。
+
+    ⚠️ 429 与 402 的处置是**相反**的：402 该放弃，429 该继续等。归到
+    一类就会做出完全错误的决策。
+    """
+    if "429" in msg or "rpm limit" in msg.lower():
+        return "RPM 限流（429）—— 秒级自愈，退避重试即可"
+    if "402" in msg:
+        return "额度耗尽"
+    if "闭源" in msg:
+        return "key 等级不足（体验版不支持闭源模型）"
+    if "403" in msg:
+        return "无权限（403）"
+    if "404" in msg:
+        return "模型名不存在（404）—— 检查拼写，不是 key 的问题"
+    return msg[:90]
 
 
 def main() -> int:
