@@ -784,12 +784,48 @@ def main() -> int:
             # 截断的产物，而不是多跳推理本身的问题。本次重跑的全部
             # 意义就在于把这个变量摁住，所以这里绝不能依赖默认值。
             ctx = int(os.getenv("EVAL_OLLAMA_NUM_CTX", "32768"))
+            # ⚠️ 必须显式 `think=False`（与 num_ctx 并列的第二个必设项）。
+            #
+            # 【踩坑记录 —— 第二个会凭空制造出假信号的默认值】
+            # `qwen3.5:4b` 是**思考模型**，默认开思考。而 `max_tokens`
+            # （→ ollama `num_predict`）是 thinking + content 的**共同**
+            # 预算，于是思维链会把预算吃光、content 留不下东西：
+            #     think=默认(开) num_predict=4000 → thinking 16326 字,
+            #                                       content **12 字**,
+            #                                       eval_count 3737, 212s
+            #     think=False    num_predict=4000 → thinking 0 字,
+            #                                       content 50 字,  22.8s
+            # 实测产出 `gaia_local-qwen3-5-4b_x2.json`：
+            #     baseline  blank 24/90 (26.7%)
+            #     agentloop blank 22/79 (27.8%)
+            #     22/22 个 blank 的 stop_reason 是 `budget`
+            #     中位延迟 264.1s（非 blank 134.3s），11 行 300s 超时
+            # 对照同一条本地链路的 `qwen3:1.7b`：n=464、blank **0.6%**、
+            # 中位 46.7s —— 差异不在链路，在"开不开思考"。
+            #
+            # ⚠️ **不能靠抬 num_predict 解决**。已反复实测的规律是
+            # **思维链长度跟随预算、而非题目难度**（见下方 max_tokens
+            # 那段：6000 只换到更长的思维链，答案质量一模一样）。
+            # 给再多预算，思考仍会吃光它。唯一的解法是关掉思考。
+            #
+            # 与 num_ctx=4096 / `<reasoning_trace>` 那两次是**同一类**
+            # 错误：一个与"多跳推理好不好"无关的技术缺陷把整臂数据判负。
+            # 区别在于这次污染是**双侧对称**的（两臂 blank 率 26.7% 对
+            # 27.8%），所以它抬高的是误差底噪、而非翻转净差的方向。
+            # 但 27% 的 blank 率已经让这份数据无法支撑任何结论。
+            #
+            # 对非思考模型（`qwen3:4b-instruct-2507-q8_0` 一类）显式传
+            # `think=False` 是安全的：ollama 对不支持思考的模型忽略该
+            # 字段。统一传而不做模型名判断 —— 按名字猜"这个模型思不思考"
+            # 会在换模型时静默失效，而这正是我们要防的那类错误。
             for st in _LLM_STAGES:
                 override_stage(st, provider="ollama", model=local_model,
                                base_url=OLLAMA_HOST, api_key_env="",
-                               extra={"options": {"num_ctx": ctx}})
+                               extra={"options": {"num_ctx": ctx},
+                                      "think": False})
             print(f"[eval] 已把 {len(_LLM_STAGES)} 个 stage 全部切到 "
-                  f"本地 ollama model={local_model} (num_ctx={ctx})")
+                  f"本地 ollama model={local_model} "
+                  f"(num_ctx={ctx}, think=False)")
         else:
             for st in _LLM_STAGES:
                 override_stage(st, provider="openai", model=args.model,
