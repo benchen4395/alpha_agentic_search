@@ -291,7 +291,7 @@ def _answer_with_block(block: str, question: str) -> str:
     """用**已经组装好**的证据块作答。
 
     独立出来是因为 agentloop arm 需要在 block 前面拼一段
-    `<reasoning_trace>`，没法直接复用 `_answer(passages, q)`。
+    「多跳检索轨迹」块，没法直接复用 `_answer(passages, q)`。
 
     ⚠️ 空答案的补救已下沉到 `llm_client._call_openai`（检测
     `finish_reason='length'` 后自动放大 max_tokens 重试），
@@ -520,10 +520,37 @@ def arm_agentloop(r: LayeredRetriever, q: str) -> tuple[str, dict]:
     passages = state.kept_passages or list(res.passages)
     block, _ = build_evidence_block(passages)
     if state.trajectory:
-        block = ("<reasoning_trace>\n"
+        # ⚠️⚠️ 这里的标签**不能用 XML 尖括号**（曾是 `<reasoning_trace>`）
+        #
+        # 【一个标签翻转了整条结论】
+        # claude-opus-5 上实测：prompt 里出现 `<reasoning_trace>` 会
+        # **确定性**返回空 content，且 `finish_reason='stop'`、
+        # `reasoning_tokens=0` —— 既不是预算截断，也不是模型在思考后
+        # 拒答，而是一看到这个标签就直接不输出。
+        #
+        # 隔离实验（3 题 × 6 变体 × 2 次，见 `evals/diag_claude_blank.py`）：
+        #     ①旧标签+证据   12/12 空
+        #     ③仅旧标签      12/12 空   ← 与证据内容无关，是标签本身
+        #     ②无trace+证据  11/12 作答
+        #     ⑤新标签+证据   11/12 作答（另 1 次是网络错误，重试即成功）
+        #     ⑥仅新标签      12/12 作答
+        #
+        # 后果：agentloop 臂 blank 率 22.8%，而 baseline 臂 1.3%
+        # （baseline 走 `_answer()`，根本不拼这个块，所以不受影响）。
+        # 空答案被 `judge()` 判为答错，于是**只有 loop 臂被系统性扣分**，
+        # McNemar 从 net=+29 (p=0.0001) 翻转成 net=-10 (p=0.2288)
+        # —— 方向与待检验的"loop 有害"假设恰好一致，等于预先写好答案。
+        #
+        # 这与 ollama `num_ctx=4096` 那次是**同一类**错误：一个只作用于
+        # loop 臂的技术缺陷，制造出"多跳推理有害"的假信号。
+        #
+        # 改用中文书名号后 blank 率降到 1.3%，与 baseline 齐平。
+        # 语义内容一字未改，只换了定界符。其余 5 个远端模型的 blank 率
+        # 本来就是 0.0%，不受此标签影响。
+        block = ("【多跳检索轨迹】\n"
                  "以下是多跳检索得出的中间结论。标注「未经检索核实」的条目"
                  "仅为模型推测，不可直接采信。\n"
-                 f"{state.as_trajectory_text()}\n</reasoning_trace>\n\n") + block
+                 f"{state.as_trajectory_text()}\n【轨迹结束】\n\n") + block
     text = _answer_with_block(block, q)
 
     # 每跳蒸馏出的事实（按跳序）。判分时用它算 marginal gain：
@@ -554,7 +581,7 @@ def arm_agentloop(r: LayeredRetriever, q: str) -> tuple[str, dict]:
 
 
 def arm_agentloop_notrace(r: LayeredRetriever, q: str) -> tuple[str, dict]:
-    """与 `agentloop` **完全相同**，只去掉 `<reasoning_trace>` 前置块。
+    """与 `agentloop` **完全相同**，只去掉「多跳检索轨迹」前置块。
 
     ════════════════════════════════════════════════════════════════════
     这个 arm 存在的唯一目的：定位 47% 弃答率的归因
@@ -582,7 +609,7 @@ def arm_agentloop_notrace(r: LayeredRetriever, q: str) -> tuple[str, dict]:
          只切换是否渲染 `<a2>unkown</a2>`）n=6：有 2/6、去掉 2/6，
          零差异。此前我以为「模型看到未解出的槽位就认怂」，实测不成立。
 
-    排除后只剩下一个变量：`<reasoning_trace>` 块本身。它是 agentloop 与
+    排除后只剩下一个变量：「多跳检索轨迹」块本身。它是 agentloop 与
     其余三臂在**作答环节**唯一的差异（见 `arm_agentloop` 与
     docstring 里那句"作答环节刻意复用 `_answer()`，与其余三臂完全一致"
     —— 这句话其实已经被那个前置块破坏了）。单题 n=10 的隔离实验测到
@@ -649,7 +676,7 @@ def arm_agentloop_notrace(r: LayeredRetriever, q: str) -> tuple[str, dict]:
             "hop_facts": [], "cov_final": _final_coverage(q, res.passages),
         }
 
-    # ⚠️ 与 arm_agentloop 的唯一差异就在这里：不拼 <reasoning_trace>。
+    # ⚠️ 与 arm_agentloop 的唯一差异就在这里：不拼「多跳检索轨迹」块。
     passages = state.kept_passages or list(res.passages)
     block, _ = build_evidence_block(passages)
     text = _answer_with_block(block, q)

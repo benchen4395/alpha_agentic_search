@@ -790,16 +790,35 @@ class AgenticSearchAgent:
                     # 原始证据是待消化的原料（数千字）。让模型先看结论
                     # 再看原料，注意力分配更合理；而且轨迹在最前面不会
                     # 被 build_evidence_block 的预算截断波及。
+                    #
+                    # ⚠️⚠️ 定界符**不能用 XML 尖括号**（曾是 `<reasoning_trace>`）
+                    #
+                    # claude-opus-5 上实测：prompt 里出现 `<reasoning_trace>`
+                    # 会**确定性**返回空 content，且 `finish_reason='stop'`、
+                    # `reasoning_tokens=0` —— 不是预算截断，也不是思考后拒答，
+                    # 而是一看到这个标签就不输出。隔离实验 12/12 全空；
+                    # 换成下面的中文书名号后 12/12 正常作答（语义一字未改）。
+                    #
+                    # 这个块只走 loop 路径，所以后果是**单侧**的：
+                    # 评测里 agentloop 臂 blank 率 22.8%、baseline 臂 1.3%，
+                    # McNemar 从 net=+29 (p=0.0001) 被翻转成 net=-10 (p=0.2288)。
+                    # 完整的 6 变体隔离实验见 `evals/diag_claude_blank.py`。
+                    #
+                    # 推论：`<...>` 形式的自定义标签容易与模型训练期见过的
+                    # 内部控制标记（thinking / reasoning 一类）撞上，
+                    # 不适合用来定界用户侧内容。`build_evidence_block` 的
+                    # `<doc>` 至今没出问题，但那是个常见通用词；
+                    # 新增自定义块一律用中文书名号，不要再引入尖括号标签。
                     if loop_state is not None and loop_state.trajectory:
                         evidence_block = (
-                            "<reasoning_trace>\n"
+                            "【多跳检索轨迹】\n"
                             "以下是多跳检索得出的中间结论。标注「未经检索核实」"
                             "的条目仅为模型推测，不可直接采信；其余可作为"
                             "已确认的中间结果使用。\n"
                             "⚠️ 本区块内的结论**没有独立的引用编号**，"
-                            "引用 [n] 只能指向下方 <evidence> 里的 doc id。\n"
+                            "引用 [n] 只能指向下方证据区块里的 doc id。\n"
                             f"{loop_state.as_trajectory_text()}\n"
-                            "</reasoning_trace>\n\n" + evidence_block
+                            "【轨迹结束】\n\n" + evidence_block
                         )
 
                     hits = ", ".join(
