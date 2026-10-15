@@ -74,3 +74,6 @@ data/search_cache/[0-9a-f][0-9a-f]/
 evals/__pycache__/
 evals/data/
 evals/out/
+
+# IDE 产物
+.myflicker/
