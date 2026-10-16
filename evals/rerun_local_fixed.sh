@@ -50,6 +50,25 @@ export PYTHONUNBUFFERED=1
 MODELS=(
   "qwen3.5:4b"
   "qwen3:4b-instruct-2507-q8_0"
+  # ⚠️ `qwen3:4b`（原始版，2.50GB）与上面的 instruct 版（4.28GB）**不是
+  # 同一个模型**：它是思考模型，且对 `think=False` 的反应与 `qwen3.5:4b`
+  # **恰好相反** —— 思维链不走 `thinking` 字段，而是内联写进 content。
+  # 实测（evals/probe_qwen3_4b_inline.py）三题里有一题 content 达 2041 字，
+  # 越过 run_multihop_eval.py:1110 的 2000 字入库截断线，末行被切成
+  #     '<答案>`”，所以输出应该以这个开始。'
+  # 而短答案在末尾 —— 截断恰好把 `Answer:` 行切掉，严格判分退化成全文
+  # 匹配。另一题更极端：think=False 跑了 792s，是 think=True 的 15 倍，
+  # 在 LLM_TIMEOUT_SEC=300 下必判超时（= 该行记 err 废数据）。
+  # 所以这个模型必须走 `--local-think`，见下面的 THINK_MODELS。
+  "qwen3:4b"
+)
+
+# 需要 `--local-think`（think=True）的模型。
+# ⚠️ 判据是**探针结果**，不是"看名字猜是不是思考模型" —— 后者在换模型时
+# 会静默失效，正是本仓库反复踩到的那类错误（见 run_multihop_eval.py 里
+# ollama 分支的注释）。这里显式列名单，加新模型时必须先跑探针。
+THINK_MODELS=(
+  "qwen3:4b"
 )
 
 # 把指定模型从显存里卸掉。keep_alive=0 是 ollama 的立即卸载语义。
@@ -88,6 +107,12 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
   done
 
   attempt=0
+  # 是否给这个模型传 think=True（见 THINK_MODELS 的说明）
+  think_arg=""
+  for tm in "${THINK_MODELS[@]}"; do
+    [ "$tm" = "$m" ] && think_arg="--local-think"
+  done
+  [ -n "$think_arg" ] && echo "[think] $m 使用 think=True（探针判定，非按名猜）"
   while : ; do
     attempt=$(( attempt + 1 ))
     echo "[run ] $m 第 ${attempt} 次尝试 ($(date '+%F %T'))"
@@ -98,7 +123,7 @@ print(len(d) if isinstance(d,list) else 0)" 2>/dev/null || echo 0)
     # 评测代码一行都执行不到，退出码 1 会被误判成"模型自身异常"。
     "$PY" evals/run_multihop_eval.py \
           --dataset gaia --limit "$LIMIT" --levels "$LEVELS" \
-          --arms "$ARMS" --repeat "$REPEAT" \
+          --arms "$ARMS" --repeat "$REPEAT" $think_arg \
           --model "ollama:$m" --tag "$safe" --out "$out" \
           < /dev/null >> "$log" 2>&1
     rc=$?

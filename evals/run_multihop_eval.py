@@ -747,6 +747,41 @@ def main() -> int:
                          "TokenVerse；加 `ollama:` 前缀则走本地 ollama"
                          "（例：ollama:qwen3:4b-instruct-2507-q8_0）。"
                          "留空则用 models_config.py 的默认配置。")
+    # ════════════════════════════════════════════════════════════════════
+    # --local-think：把本地 ollama 的 `think` 从 False 翻成 True
+    # ════════════════════════════════════════════════════════════════════
+    # 【为什么必须做成显式开关，而不是按模型名判断】
+    # 下面 ollama 分支的注释已经写明：按名字猜"这个模型思不思考"
+    # 会在换模型时静默失效，而那正是要防的错误。但**不能**因此就把
+    # `think=False` 焊死 —— 实测 `qwen3:4b`（原始版，非 instruct）
+    # 与 `qwen3.5:4b` 的行为**恰好相反**：
+    #
+    #                     think=False              think=True
+    #   预算占用          33%                      30%       （都安全）
+    #   耗时             29~**792s**               22~50s    （差 15 倍）
+    #   content          1702~**2041 字**（内联）   10~12 字
+    #   末行             偶发损坏（见下）            全部正确
+    #
+    # `qwen3:4b` 对 `think=False` 的反应与别的思考模型不同：思维链
+    # 不走 `thinking` 字段，而是**内联写进 content**（带 `<think>` 标签）。
+    # 实测三题里有一题 content 达 2041 字，越过 run_multihop_eval.py:1110
+    # 的 2000 字入库截断线，末行被切成
+    #     '<答案>`”，所以输出应该以这个开始。'
+    # —— 而短答案在**末尾**，截断恰好把 `Answer:` 行切掉，严格判分
+    # 退化成全文匹配。另一题更极端：think=False 跑了 **792 秒**，
+    # 是 think=True 的 15 倍，在 LLM_TIMEOUT_SEC=300 下必判超时。
+    #
+    # 所以正确的修法是给操作者一个显式开关，由**人**依据探针结果
+    # 决定，而不是让代码猜模型族。用法：
+    #     --model ollama:qwen3:4b --local-think          # → think=True
+    #     --model ollama:qwen3.5:4b                      # → think=False（默认）
+    ap.add_argument("--local-think", action="store_true",
+                    help="本地 ollama 阶段传 think=True 而非默认的 False。"
+                         "仅用于「关思考反而让思维链内联进 content」的模型"
+                         "（实测 qwen3:4b 原始版属此类：content 会涨到 "
+                         "2000+ 字并可能截断末行，且慢 15 倍）。"
+                         "对不思考的模型该字段被忽略，故传错无害。")
+
     ap.add_argument("--tag", default="",
                     help="写入每一行结果的标签（一般填模型名），"
                          "供跨模型报表分组")
@@ -818,14 +853,22 @@ def main() -> int:
             # `think=False` 是安全的：ollama 对不支持思考的模型忽略该
             # 字段。统一传而不做模型名判断 —— 按名字猜"这个模型思不思考"
             # 会在换模型时静默失效，而这正是我们要防的那类错误。
+            #
+            # ⚠️ 但**存在反例**，所以留了 `--local-think` 逃生口：
+            # `qwen3:4b` 原始版对 `think=False` 的反应是把思维链内联写进
+            # content（不是走 thinking 字段），实测 content 涨到 2041 字、
+            # 越过 2000 字入库截断线后末行被切坏，且单题耗时可达 792s。
+            # 详见 --local-think 的 argparse 注释。判据是**探针结果**，
+            # 不是模型名。
+            think_flag = bool(args.local_think)
             for st in _LLM_STAGES:
                 override_stage(st, provider="ollama", model=local_model,
                                base_url=OLLAMA_HOST, api_key_env="",
                                extra={"options": {"num_ctx": ctx},
-                                      "think": False})
+                                      "think": think_flag})
             print(f"[eval] 已把 {len(_LLM_STAGES)} 个 stage 全部切到 "
                   f"本地 ollama model={local_model} "
-                  f"(num_ctx={ctx}, think=False)")
+                  f"(num_ctx={ctx}, think={think_flag})")
         else:
             for st in _LLM_STAGES:
                 override_stage(st, provider="openai", model=args.model,

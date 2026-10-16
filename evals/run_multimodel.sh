@@ -183,6 +183,17 @@ MODELS=(
   "deepseek-v4.1-flash"
   "glm-5.3"
   "kimi-k3"
+  # ── flash 思考档 ──
+  # ⚠️ `qwen3.8-flash` 是思考模型（有 reasoning_content），且思维链**极长**
+  # （实测 8704~11258 字），远超 max_tokens=4000 预算。
+  # 但 llm_client 的三级补救链会在 finish='length' 时自动触发
+  # `thinking={'type':'disabled'}` 救回 content（TokenVerse 认该字段，
+  # 实测 1.2s 即可获得干净答案）。
+  # baseline  超时发生在 qwen3.8-flash 的第一次调用时（默认 LLM_TIMEOUT=150s），
+  # 但 run_multimodel.sh 已把 LLM_TIMEOUT_SEC=300 导出，
+  # 所以正式跑的补救链会在预算内完成。
+  # 命名探针确认：qwen3.8-flash ✅  qwen-3.8-flash ❌（404）
+  "qwen3.8-flash"
   # ── 弱档 ──
   # 不在这里跑：本地小模型（qwen3:4b / 1.7b / 3.5:4b）走 ollama，
   # 由 run_local_refs.sh 串行接管。本地推理的模型权重与评测自身的
