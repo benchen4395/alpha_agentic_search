@@ -22,7 +22,11 @@
 # 等待 EXIT2_WAIT 秒再续跑，靠 [resume] 机制接上断点（只恢复成功行，
 # 故障行一律丢弃重跑，避免网络故障被当成"模型答错"污染准确率）。
 # ════════════════════════════════════════════════════════════════════════
-set -uo pipefail
+# ⚠️ 刻意**不**用 `set -u`：下面要从 ~/.bash_profile 取 API key，而那个
+# 文件含 conda 初始化等第三方逻辑，在 `set -u`（未定义变量即报错）下会
+# 直接把脚本炸掉 —— 实测表现为「脚本启动后立刻静默退出、输出为空」，
+# 极难归因（看上去像 nohup 或权限问题）。
+set -o pipefail
 cd "$(dirname "$0")/.."
 
 PY="${PY:-/opt/anaconda3/envs/search-agent/bin/python}"
@@ -34,8 +38,19 @@ LIMIT=116
 REPEAT=2
 WANT=$(( LIMIT * 2 * REPEAT ))     # 116 题 × 2 臂 × 2 轮 = 464
 
-# shellcheck source=/dev/null
-[ -f ~/.bash_profile ] && source ~/.bash_profile 2>/dev/null
+# 只摘 API key，不整体 source —— 见上面 set -u 那段的理由。
+# key 不在环境里时才去 rc 文件捞，避免覆盖调用方显式传入的值。
+if [ -z "${TOKENVERSE_API_KEY:-}" ] && [ -f ~/.bash_profile ]; then
+  TOKENVERSE_API_KEY=$(
+    grep -E '^[[:space:]]*export[[:space:]]+TOKENVERSE_API_KEY=' ~/.bash_profile \
+    | tail -1 | sed -E 's/^[^=]*=//; s/^"//; s/"$//; s/^'"'"'//; s/'"'"'$//'
+  )
+  export TOKENVERSE_API_KEY
+fi
+if [ -z "${TOKENVERSE_API_KEY:-}" ]; then
+  echo "[fail] TOKENVERSE_API_KEY 未设置，且 ~/.bash_profile 里也没捞到"
+  exit 1
+fi
 
 export LLM_TIMEOUT_SEC="${LLM_TIMEOUT_SEC:-300}"
 export LLM_STREAM_TIMEOUT_SEC="${LLM_STREAM_TIMEOUT_SEC:-300}"
