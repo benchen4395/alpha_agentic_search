@@ -29,6 +29,20 @@
 # 所以每个模型跑完显式 unload，下一个再上。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# 挂 caffeinate 挡睡眠。实测教训：本脚本曾因机器重启被打死（189/464 行处）。
+# 本脚本是守护循环，它自己就要活好几小时，所以必须用 exec 整体包起来——
+# 只在内层 $PY 前加 caffeinate 的话，重试间隙的 sleep 窗口仍会被睡眠穿过。
+#
+# ⚠️ 本脚本开了 `set -u`，所以引用未定义变量必须带默认值（${X:-}）。
+# 写成 `[[ -z "$CAFF_WRAPPED" ]]` 会直接报 unbound variable 并退出 ——
+# 这与本仓库之前那个「set -u + source ~/.bash_profile 导致静默退出」的
+# 坑是同一类：严格模式下任何未定义引用都是致命的。
+if [[ -z "${CAFF_WRAPPED:-}" ]]; then
+    export CAFF_WRAPPED=1
+    echo "[caffeinate] 挂防睡眠守护并重入脚本"
+    exec caffeinate -ims "$0" "$@"
+fi
 PY="/opt/anaconda3/envs/search-agent/bin/python"
 OUT_DIR="evals/out/multimodel_fixed"
 LOG_DIR="$OUT_DIR/logs"

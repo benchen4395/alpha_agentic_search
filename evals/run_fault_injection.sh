@@ -38,6 +38,27 @@ set -o pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 
+# ════════════════════════════════════════════════════════════════════
+# 挂 caffeinate 挡睡眠 —— 否则长跑任务会被系统打死
+# ════════════════════════════════════════════════════════════════════
+# 实测教训：本脚本首次运行时没挂 caffeinate，跑到 p=0.01 的 77/232 行
+# 时机器重启（3 个并行任务全挂）。本实验单档约 3 小时、三档约 9 小时，
+# 这个长度下"机器不会睡/不会重启"不是个合理假设。
+#
+# 选项说明：
+#   -i 挡系统空闲睡眠（最关键）
+#   -m 挡磁盘睡眠（FAISS 索引 596k 向量在盘上，磁盘睡了会超时）
+#   -s 挡系统睡眠（仅接电源时生效）
+# 不加 -d：屏幕该睡就让它睡，没必要烧背光。
+#
+# 用 exec 重入而非在每个 $PY 前加 caffeinate：后者只能保护单次调用，
+# 档与档之间的 sleep 300 窗口仍会被睡眠穿过。$CAFF_WRAPPED 防死循环。
+if [[ -z "$CAFF_WRAPPED" ]]; then
+    export CAFF_WRAPPED=1
+    echo "[caffeinate] 挂防睡眠守护并重入脚本"
+    exec caffeinate -ims "$0" "$@"
+fi
+
 PY=/opt/anaconda3/envs/search-agent/bin/python
 MODEL="gpt-5.6-terra"
 OUTDIR="evals/out/fault_injection"

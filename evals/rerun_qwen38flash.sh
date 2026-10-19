@@ -29,6 +29,15 @@
 set -o pipefail
 cd "$(dirname "$0")/.."
 
+# 挂 caffeinate 挡睡眠。实测教训：本脚本曾因机器重启被打死（281/464 行处）。
+# 本脚本是守护循环，它自己就要活好几小时，所以必须用 exec 整体包起来——
+# 只在内层 $PY 前加 caffeinate 的话，重试间隙的 sleep 窗口仍会被睡眠穿过。
+if [[ -z "$CAFF_WRAPPED" ]]; then
+    export CAFF_WRAPPED=1
+    echo "[caffeinate] 挂防睡眠守护并重入脚本"
+    exec caffeinate -ims "$0" "$@"
+fi
+
 PY="${PY:-/opt/anaconda3/envs/search-agent/bin/python}"
 MODEL="qwen3.8-flash"
 TAG="qwen3-8-flash"
