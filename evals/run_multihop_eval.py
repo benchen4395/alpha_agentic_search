@@ -1064,6 +1064,14 @@ def main() -> int:
         print(f"[fault] 设定 p={fstat['fault_p']}  实测 p="
               f"{fstat['observed_p']:.4f}  "
               f"({fstat['hits_total']}/{fstat['calls_total']} 次调用)")
+        # 按臂打印：公式里的 k 是每臂各自的每题调用数，
+        # 混合平均值对任何一臂都不成立。
+        for arm, d in sorted(fstat["by_arm"].items()):
+            nrow = sum(1 for x in rows if x.get("arm") == arm
+                       and not x.get("err"))
+            k = d["calls"] / nrow if nrow else 0.0
+            print(f"[fault]   {arm:<10} {d['calls']:>5} 次调用 "
+                  f"({k:.2f} 次/题)  实测 p={d['observed_p']:.4f}")
 
     if args.repeat > 1:
         _variance_report(rows, arm_names, args.repeat)
@@ -1118,6 +1126,9 @@ def _run_one_pass(cases, arm_names, r, rows: list[dict], rep: int,
               f"{c.question[:70]}…\n  gold: {c.answer}")
         for a in pending:
             t0 = time.perf_counter()
+            # 告知注入模块当前所处的臂，使计数能按臂拆分。
+            # 必须在 try 之前设置：ARMS[a]() 一进去就会发 LLM 调用。
+            _fault_inject.set_arm(a)
             try:
                 text, meta = ARMS[a](r, c.question)
             except Exception as e:

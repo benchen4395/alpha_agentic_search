@@ -117,6 +117,27 @@ _lock = threading.Lock()
 _rng = random.Random(FAULT_SEED)
 _calls: Counter[str] = Counter()     # stage -> 总调用次数
 _hits: Counter[str] = Counter()      # stage -> 被注入次数
+_calls_arm: Counter[str] = Counter()  # arm -> 总调用次数
+_hits_arm: Counter[str] = Counter()   # arm -> 被注入次数
+
+# 当前所处的臂。必须是 thread-local：`run_multihop_eval.py` 用
+# ThreadPoolExecutor 并发跑题，若用普通全局变量，A 线程设的臂会被
+# B 线程读到，计数全错。
+_ctx = threading.local()
+
+
+def set_arm(arm: str | None) -> None:
+    """声明当前线程正在跑哪个臂。
+
+    【为什么必须按臂拆分计数】本实验要验证的公式是
+        baseline : P = p          agentloop: P = 1-(1-p)^k
+    而 k 是**每臂各自**的调用数。若只记总数，就只能算出一个混合的
+    平均调用数，无法分别对两臂验证公式 —— 整个实验的核心读数就没了。
+
+    冒烟测试实测：3 题共 21 次调用（baseline 3 次 + agentloop 18 次），
+    混在一起是 3.5 次/行，这个数字对任何一臂都不成立。
+    """
+    _ctx.arm = arm
 
 
 def enabled() -> bool:
@@ -140,10 +161,13 @@ def maybe_inject(stage: str) -> str | None:
         return None
 
     with _lock:
+        arm = getattr(_ctx, "arm", None) or "unknown"
         _calls[stage] += 1
+        _calls_arm[arm] += 1
         hit = _rng.random() < FAULT_P
         if hit:
             _hits[stage] += 1
+            _hits_arm[arm] += 1
 
     if not hit:
         return None
@@ -160,8 +184,22 @@ def stats() -> dict:
     with _lock:
         calls = dict(_calls)
         hits = dict(_hits)
+        calls_arm = dict(_calls_arm)
+        hits_arm = dict(_hits_arm)
     tc = sum(calls.values())
     th = sum(hits.values())
+
+    # 按臂反推每题调用数 k 与整题中招率，这是验证公式的核心读数。
+    # 注意 `calls_per_row` 要用该臂自己的行数做分母，不能用总行数。
+    per_arm = {}
+    for arm, c in calls_arm.items():
+        h = hits_arm.get(arm, 0)
+        per_arm[arm] = {
+            "calls": c,
+            "hits": h,
+            "observed_p": (h / c) if c else 0.0,
+        }
+
     return {
         "fault_p": FAULT_P,
         "fault_mode": FAULT_MODE,
@@ -172,6 +210,9 @@ def stats() -> dict:
         "observed_p": (th / tc) if tc else 0.0,
         "calls_by_stage": calls,
         "hits_by_stage": hits,
+        # ⚠️ 下面这两项是本实验的核心读数：公式里的 k 是**每臂各自**
+        # 的每题调用数，混合统计出来的平均值对任何一臂都不成立。
+        "by_arm": per_arm,
     }
 
 
