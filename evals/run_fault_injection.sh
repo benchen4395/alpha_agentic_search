@@ -56,7 +56,11 @@ cd "$(dirname "$0")/.." || exit 1
 if [[ -z "$CAFF_WRAPPED" ]]; then
     export CAFF_WRAPPED=1
     echo "[caffeinate] 挂防睡眠守护并重入脚本"
-    exec caffeinate -ims "$0" "$@"
+    # ⚠️ 用 `bash "$0"` 而非 `"$0"`：后者要求 $0 有可执行位，而通过
+    # write_to_file 新建的脚本默认是 0644 —— 实测就碎在这里，报
+    # "Permission denied" 且整个实验根本没跑起来（外层日志只有两行）。
+    # 显式走 bash 与执行位无关，比 chmod 更不容易在下次新建脚本时复发。
+    exec caffeinate -ims bash "$0" "$@"
 fi
 
 PY=/opt/anaconda3/envs/search-agent/bin/python
