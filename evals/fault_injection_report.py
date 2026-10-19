@@ -20,6 +20,27 @@ p=5% → Δ=-25.9pp。
 只要调用多的那一臂多，它就恒定显得更差。这就是"受污染的 harness
 自动产出 agent 无用"的机制。
 
+⚠️⚠️ 【公式是上界，不是点估计 —— 预先声明，避免事后找补】
+公式假设"一次中招 ⟹ 整题失败"。但 agentloop 有 7 次调用，若中招的
+是靠前的某一跳，后续跳可能补偿回来（重新检索、换个子问题）。因此
+    0  ≤  |实测偏差|  ≤  |预测偏差|
+三种结果的解读**必须在看到数据前定好**，否则就是在给结论找借口：
+
+  ① 实测 ≈ 预测（残差小）
+     ⟹ 机制成立，且多跳结构对单点故障**无**冗余。
+
+  ② 0 < 实测 < 预测（残差为正，即实测偏差小于预测）
+     ⟹ 机制成立，但被多跳冗余部分抵消。此时应报告**衰减系数**
+        η = 实测/预测，它本身是有价值的量：它度量了 agent 架构
+        对单点故障的容错能力。注意 η < 1 **不削弱**主张 ——
+        主张是"方向恒定为负且量级可观"，不是"精确等于上界"。
+
+  ③ 实测 ≈ 0 或符号为正
+     ⟹ 机制被证伪。本工作的核心主张不成立，必须如实报告。
+
+判定阈值预先定死：|残差| < 2pp 记为 ①；η ∈ [0.3, 1] 记为 ②；
+η < 0.3 记为 ③。
+
 本脚本把设定的 p 代入公式算预测值，与实测的准确率差对比。
 若两者在三个 p 档上都吻合，则机制被因果地确立 —— 而不是靠
 "我们项目踩过 5 个坑"这种轶事。
@@ -145,7 +166,7 @@ def main() -> int:
     print("-" * 100)
     print(f"  {'p设定':>7}{'p实测':>8} │{'k_bl':>6}{'k_al':>6} │"
           f"{'BL空%':>7}{'AL空%':>7} │{'BL准%':>7}{'AL准%':>7}"
-          f"{'实测Δ':>8}{'预测Δ':>8}{'残差':>7}")
+          f"{'实测Δ':>8}{'预测Δ':>8}{'残差':>7}{'η':>7}")
     print("-" * 100)
 
     rowsout = []
@@ -154,7 +175,17 @@ def main() -> int:
             continue
         rows = json.loads(f.read_text())
         fs_path = f.with_suffix(".faultstats.json")
-        fs = json.loads(fs_path.read_text()) if fs_path.exists() else {}
+
+        # ⚠️ faultstats 只在跑完时落盘。它缺失 = 这一档还在跑。
+        # 必须**显式跳过**而不是用默认值兜底：没有它就取不到 fault_p
+        # 与按臂调用数，`fs.get("fault_p", 0.0)` 会得到 p=0，于是预测Δ
+        # 恒为 0、残差等于实测值、η 恒为 0 —— 表格看起来正常，数字全是
+        # 垃圾，还会把半成品误判为「机制被证伪」。
+        if not fs_path.exists():
+            nok = sum(1 for r in rows if not r.get("err"))
+            print(f"  {f.name}: ⏳ 运行中（{nok}/232 行，faultstats 未落盘），跳过")
+            continue
+        fs = json.loads(fs_path.read_text())
 
         b, a = arm_stats(rows, "baseline"), arm_stats(rows, "agentloop")
         if b["n"] == 0 or a["n"] == 0:
@@ -193,7 +224,8 @@ def main() -> int:
         print(f"  {p_set:>7.3f}{p_obs:>8.4f} │{k_bl:>6.2f}{k_al:>6.2f} │"
               f"{b['blank']:>7.1f}{a['blank']:>7.1f} │"
               f"{b['acc']:>7.1f}{a['acc']:>7.1f}"
-              f"{d_obs_adj:>+8.2f}{d_pred:>+8.2f}{resid:>+7.2f}")
+              f"{d_obs_adj:>+8.2f}{d_pred:>+8.2f}{resid:>+7.2f}"
+              f"{(d_obs_adj / d_pred if d_pred else 0):>7.2f}")
         rowsout.append((p_set, p_obs, k_bl, k_al, d_obs_adj, d_pred,
                         b, a, rows))
 
@@ -220,12 +252,40 @@ def main() -> int:
 
     print()
     print("=" * 100)
+    print("  判定（阈值在看到数据前已写死，见本文件 docstring）")
+    print("=" * 100)
+    etas = [d_obs / d_pred for _, _, _, _, d_obs, d_pred, _, _, _ in rowsout
+            if d_pred]
+    resids = [abs(d_obs - d_pred)
+              for _, _, _, _, d_obs, d_pred, _, _, _ in rowsout]
+    if etas:
+        eta = sum(etas) / len(etas)
+        mres = sum(resids) / len(resids)
+        print(f"  平均衰减系数 η = {eta:.2f}   平均 |残差| = {mres:.2f}pp")
+        if mres < 2.0:
+            print("  → ① 机制成立，且多跳结构对单点故障无冗余")
+            print("     臂间差可被「调用次数 × 每次失败率」完全解释。")
+        elif 0.3 <= eta <= 1.0:
+            print("  → ② 机制成立，但被多跳冗余部分抵消")
+            print(f"     η={eta:.2f} 本身是有价值的量：它度量了 agent 架构")
+            print("     对单点故障的容错能力。主张是「方向恒定为负且量级")
+            print("     可观」，不是「精确等于上界」，故 η<1 不削弱结论。")
+        elif eta > 1.0:
+            print("  → 实测偏差**超出**上界，说明存在公式未覆盖的放大路径")
+            print("     （例如注入的空答污染了后续跳的输入）。需进一步排查。")
+        else:
+            print(f"  → ③ η={eta:.2f} < 0.3，机制被证伪。")
+            print("     核心主张不成立，必须如实报告。")
+
+    print()
+    print("=" * 100)
     print("  读表提示")
     print("=" * 100)
     print("  • 「实测Δ」已扣除零注入参照的真实效应，只保留注入造成的增量")
-    print("  • 「预测Δ」= [(1-p)^k_bl − (1-p)^k_al] × 100，用**实测** p 与 k")
-    print("  • 残差接近 0 ⟹ 臂间差可被「调用次数 × 每次失败率」完全解释，")
-    print("    不需要任何「agent 架构有害」的解释")
+    print("  • 「预测Δ」= [(1-p)^k_al − (1-p)^k_bl] × 100，用**实测** p 与 k")
+    print("  • 「η」= 实测/预测 = 衰减系数。公式假设「一次中招⟹整题失败」，")
+    print("    但 agentloop 有 7 次调用，靠前的跳中招后可能被后续跳补偿，")
+    print("    故公式是**上界**而非点估计，η ≤ 1 属预期之内。")
     print("  • 核心推论：k_al > k_bl ⟹ 预测Δ 恒为负。偏差方向与模型能力、")
     print("    题目难度、p 的大小**都无关** —— 调用多的臂恒定显得更差。")
     print("    所以任何未做两臂空答率对称性检查的 agent 评测，其「agent")
