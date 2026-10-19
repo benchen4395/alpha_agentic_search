@@ -74,6 +74,27 @@ MODELS: list[tuple[str, list[str]]] = [
     ("qwen3:4b", ["evals/out/multimodel_fixed/gaia_local-qwen3-4b_x2.json"]),
 ]
 
+# 附录阈值：任一臂的**作答率**低于此值则降为附录，不计入主表统计。
+#
+# 【为什么要有这个门槛】本工作的主结论是跨模型的**符号分布**
+# （正几个负几个）。一个几乎不作答的模型在这个统计里与健康模型
+# **权重相同**，但它提供的信息量几乎为零：作答率 7% 时，双臂都答
+# 的题只剩十几道，那个「净差」几乎全由噪声决定。让它跟 gpt-5.6-terra
+# （作答率 98%）各投一票，是用噪声稀释信号。
+#
+# 【为什么用阈值而不是逐个指定】判据必须是**机械且与结果无关**的。
+# 若按模型名逐个标注「这个入附录」，就无法自证不是「剔除了结论不利的
+# 那几个」—— 而本工作整篇都在讲测量偏差，自己先开个口子是自相矛盾的。
+# 阈值对所有模型一视同仁，且表里会把附录模型**照常全量打印**，
+# 只是不计入汇总—— 读者能自己验证掉进去的那几个是什么。
+#
+# 阈值取 15%：实测各模型「最低臂作答率」排序后存在一条很宽的空白带 ——
+# qwen3:4b 是 6.9%，次低的 qwen3:4b-instruct 是 29.7%，中间 22.8pp 没有
+# 任何模型。阈值落在带内，**在 10%~29% 之间任意取值入选集合完全不变**，
+# 因此不存在"卡线微调就能改变结论"的风险。这个敏感性必须自查并写明，
+# 否则门槛本身就成了新的研究者自由度。
+APPENDIX_ANSWER_RATE = 15.0
+
 
 def load_rows(rels: list[str]) -> list[dict] | None:
     """读并合并多个产出文件。全部缺失返回 None。"""
@@ -253,6 +274,8 @@ def main() -> int:
     pooled = {False: [0, 0], True: [0, 0]}
     pooled_n = {False: 0, True: 0}
     asym: list[tuple] = []
+    main_lines: list[str] = []
+    appendix_lines: list[str] = []
 
     for lab, rels in MODELS:
         rows = load_rows(rels)
@@ -272,21 +295,40 @@ def main() -> int:
         for bw in (False, True):
             nk, fix, brk, p = analyze(rows, bw)
             res[bw] = (nk, fix - brk, p, fix, brk)
-            pooled[bw][0] += fix
-            pooled[bw][1] += brk
-            pooled_n[bw] += nk
-        signs.append((res[False][1], res[True][1]))
         asym.append((lab,) + blank_asymmetry(rows))
+
+        # ── 附录判定：门槛机械、与结果无关，先判再算 ──────────────
+        # 用「作答率」而非「准确率」做判据：准确率低可能是题难（真实信号），
+        # 但作答率低意味着**根本没进入对比**，配对格子是空的。
+        ans_rate = min(100 - stat["baseline"][0], 100 - stat["agentloop"][0])
+        is_appendix = ans_rate < APPENDIX_ANSWER_RATE
+        if not is_appendix:
+            signs.append((res[False][1], res[True][1]))
+            for bw in (False, True):
+                pooled[bw][0] += res[bw][3]
+                pooled[bw][1] += res[bw][4]
+                pooled_n[bw] += res[bw][0]
 
         # CI 用口径B（弃答判错）—— 它保留全部配对，功效最高。
         nk, net, p, fix, brk = res[True]
         lo, hi = mcnemar_ci(fix, brk, nk)
-        print(f"  {lab:<21}{err:>5}"
-              f"{stat['baseline'][0]:>7.1f}{stat['agentloop'][0]:>7.1f}"
-              f"{stat['agentloop'][0] - stat['baseline'][0]:>+7.1f}"
-              f"{stat['baseline'][1]:>7.1f}{stat['agentloop'][1]:>7.1f}  │"
-              f"{nk:>5}{net:>+5}{p:>8.4f}"
-              f"   [{lo:>+6.1f},{hi:>+6.1f}]")
+        mark = " ‡" if is_appendix else "  "
+        line = (f"  {lab:<19}{mark}{err:>5}"
+                f"{stat['baseline'][0]:>7.1f}{stat['agentloop'][0]:>7.1f}"
+                f"{stat['agentloop'][0] - stat['baseline'][0]:>+7.1f}"
+                f"{stat['baseline'][1]:>7.1f}{stat['agentloop'][1]:>7.1f}  │"
+                f"{nk:>5}{net:>+5}{p:>8.4f}"
+                f"   [{lo:>+6.1f},{hi:>+6.1f}]")
+        (appendix_lines if is_appendix else main_lines).append(line)
+
+    for ln in main_lines:
+        print(ln)
+    if appendix_lines:
+        print()
+        print(f"  ‡ 附录（作答率 < {APPENDIX_ANSWER_RATE:.0f}%，"
+              f"不计入下方符号分布与 Pooled）")
+        for ln in appendix_lines:
+            print(ln)
 
     # ── 符号分布：这才是本表的核心结论 ──────────────────────────
     print("-" * 112)
@@ -349,6 +391,11 @@ def main() -> int:
     print("=" * 112)
     print("  • 净差 > 0 = agentloop 比 baseline 多答对的题数")
     print("  • 口径A 丢弃弃答（干净、功效低）；口径B 弃答判错（功效高、把弃答当答错）")
+    print(f"  • ‡ 标记 = 任一臂作答率 < {APPENDIX_ANSWER_RATE:.0f}%，降为附录。")
+    print("    判据是**作答率**不是准确率：准确率低可能是题难（真实信号），")
+    print("    但作答率低意味着配对格子本身是空的，净差几乎全由噪声决定。")
+    print("    门槛对所有模型一视同仁、且附录模型照常全量打印 —— 读者能")
+    print("    自行验证掉进去的是哪几个，不存在「剔除结论不利项」的操作空间。")
     print("  • 95% CI 是**零结果的关键**：p 值只说「没检出差异」，CI 才能说")
     print("    「能排除多大的差异」。CI 窄到 ±2pp 才够支撑「不值得付 3.4x 成本」。")
     print("  • 弱基座（qwen3*）弃答率 60~75%，口径A 的 n 会掉到 40 多 ——")
