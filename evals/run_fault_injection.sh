@@ -1,0 +1,132 @@
+#!/bin/bash
+# ════════════════════════════════════════════════════════════════════════
+# 故障注入实验：把「调用次数不对称 → 方向性偏差」从轶事变成因果证据
+# ════════════════════════════════════════════════════════════════════════
+#
+# 【要证明什么】
+# agentloop 每题约 6~7 次 LLM 调用，baseline 只有 1 次。若每次调用有
+# 概率 p 触发某个缺陷（返回空答→被判答错），则整题中招率为
+#       baseline : P = p            agentloop: P = 1-(1-p)^k
+# p=2%、k=6 时是 2.0% vs 11.4%。于是**在没有任何真实效应的前提下**，
+# harness 会读出约 -9.4pp 的「agentloop 更差」。
+#
+# 这个推导此前只有轶事支撑（本项目踩过 5 个同构的坑，见
+# DATA_PROVENANCE.md）。审稿人完全可以说「那是你们代码烂」。本实验
+# 把 p 变成**实验者控制的自变量**，检验实测臂间差是否落在预测值上 ——
+# 这就从相关性变成了因果性。
+#
+# 【为什么要扫 3 个 p 而不是 1 个】
+# 单点吻合可能是巧合。而 1-(1-p)^k 是**非线性**的：p 翻倍时偏差并非
+# 翻倍（p=1%→6.8%，p=2%→11.4%，只涨 1.7 倍而非 2 倍）。扫 3 个点才
+# 能验证这条特定曲线，而不是任何一条单调递增的曲线。
+#
+# 【为什么选 gpt-5.6-terra】
+# 1. 它是基线数据里弃答率最低的远端模型（修复后 1.7%）—— 本底噪声
+#    越低，注入效应越干净，不会被模型自己的弃答淹没
+# 2. 中位延迟约 12s，116 题 x 2 臂单轮约 40 分钟，三档可在半天内跑完
+# 3. 它的真实效应已测（net=-5, p=0.4583, CI [-6.7,+2.4]）—— 注入前后
+#    对比有明确的参照点
+#
+# 【用法】
+#   bash evals/run_fault_injection.sh            # 跑全部三档
+#   bash evals/run_fault_injection.sh 0.02       # 只跑 p=0.02
+#
+# ⚠️ 本脚本的产出**不可**用作模型能力结论，只能用于方法论分析。
+#    产出目录与文件名都带 fault 标记，日志里也有横幅。
+# ════════════════════════════════════════════════════════════════════════
+set -o pipefail
+
+cd "$(dirname "$0")/.." || exit 1
+
+PY=/opt/anaconda3/envs/search-agent/bin/python
+MODEL="gpt-5.6-terra"
+OUTDIR="evals/out/fault_injection"
+mkdir -p "$OUTDIR"
+
+# ⚠️ 不要 `source ~/.bash_profile`：conda 的 init 段会引用未定义变量，
+# 在严格模式下会让脚本静默退出（本仓库已踩过，见 rerun_qwen38flash.sh）。
+# 只精确取出需要的那一个 key。
+TOKENVERSE_API_KEY=$(grep -E '^[[:space:]]*export[[:space:]]+TOKENVERSE_API_KEY=' \
+    ~/.bash_profile 2>/dev/null | tail -1 | sed -E 's/^[^=]*=//; s/^"//; s/"$//')
+export TOKENVERSE_API_KEY
+if [[ -z "$TOKENVERSE_API_KEY" ]]; then
+    echo "❌ 未取到 TOKENVERSE_API_KEY，终止（否则会跑出 116 题全 err）"
+    exit 1
+fi
+
+export LLM_TIMEOUT_SEC=300 EVAL_LLM_TIMEOUT=300 PYTHONUNBUFFERED=1
+# 固定种子：注入序列必须可复现，否则「换个种子结论就变」无法反驳。
+export FAULT_SEED=20261019
+export FAULT_MODE=empty
+
+# 要扫的 p 值。覆盖「真实缺陷的典型量级」：本项目 5 个真实缺陷里，
+# 最轻的 claude reasoning_trace 是每次调用约 3.6%，最重的 think bug
+# 接近 30%。取 1%/2%/5% 覆盖轻中度区间 —— 这是最危险的区间，
+# 因为它小到不会触发任何告警，却足以翻转结论。
+PS=("${@:-0.01 0.02 0.05}")
+read -r -a PS <<< "${PS[*]}"
+
+echo "════════════════════════════════════════════════════════════"
+echo "  故障注入实验   model=$MODEL   seed=$FAULT_SEED"
+echo "  要扫的 p: ${PS[*]}"
+echo "════════════════════════════════════════════════════════════"
+
+for p in "${PS[@]}"; do
+    tagp="${p//./}"                      # 0.02 -> 002
+    out="$OUTDIR/gaia_fault_p${tagp}.json"
+
+    # 已完成就跳过：本脚本可能被反复调用（断网重试）。
+    # 判据用**成功行数**而非文件是否存在 —— err 行在 resume 时会被
+    # 丢弃重跑，按文件行数判断会把半成品误判为已完成。
+    if [[ -f "$out" ]]; then
+        nok=$($PY - "$out" <<'EOF'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    print(sum(1 for r in d if not r.get("err")))
+except Exception:
+    print(0)
+EOF
+)
+        if [[ "$nok" -ge 232 ]]; then
+            echo ""
+            echo "✓ p=$p 已完成（$nok 成功行），跳过"
+            continue
+        fi
+        echo ""
+        echo "↻ p=$p 续跑（已有 $nok/232 成功行）"
+    fi
+
+    echo ""
+    echo "────────────────────────────────────────────────────────────"
+    echo "▶ p=$p  →  $out"
+    echo "────────────────────────────────────────────────────────────"
+
+    # repeat=1：注入实验不需要多轮。多轮是用来估**运行间随机性**的，
+    # 而本实验的随机性来源（注入）已由固定种子控制，再跑一轮只是
+    # 把同一条注入序列重放，不增加任何信息，却要多花一倍预算。
+    FAULT_P="$p" $PY evals/run_multihop_eval.py \
+        --dataset gaia --limit 116 --levels 1,2,3 \
+        --arms baseline,agentloop --repeat 1 \
+        --model "$MODEL" \
+        --tag "fault_p${tagp}" \
+        --out "$out" 2>&1 | tee "$OUTDIR/log_p${tagp}.txt"
+
+    rc=${PIPESTATUS[0]}
+    echo ""
+    if [[ $rc -eq 2 ]]; then
+        echo "⚠️ p=$p 熔断退出（基建故障）。等 300s 后继续下一档。"
+        echo "   本档可稍后重跑本脚本续上。"
+        sleep 300
+    elif [[ $rc -ne 0 ]]; then
+        echo "⚠️ p=$p 异常退出 rc=$rc"
+    else
+        echo "✓ p=$p 完成"
+    fi
+done
+
+echo ""
+echo "════════════════════════════════════════════════════════════"
+echo "  全部完成。用下面的命令出分析表："
+echo "    $PY evals/fault_injection_report.py"
+echo "════════════════════════════════════════════════════════════"
