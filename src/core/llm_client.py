@@ -44,6 +44,7 @@ from src.configs.models_config import (
     REASONING_SALVAGE_MAX_TOKENS, RECOVER_FROM_REASONING,
     get_stage_config, local_stages,
 )
+from src.core import fault_injection as _fault_inject
 
 # ════════════════════════════════════════════════════════════════════════
 # 速率限制治理（RPM 节流 + 429 重试）
@@ -812,6 +813,27 @@ def _resolve_cfg(stage: str, overrides: dict[str, Any]) -> dict[str, Any]:
 # 对外入口：非流式
 # ============================================================
 def chat(stage: str, messages: list[dict], **overrides: Any) -> str:
+    # ════════════════════════════════════════════════════════════════
+    # 受控故障注入（默认关闭，见 src/core/fault_injection.py）
+    # ════════════════════════════════════════════════════════════════
+    # 【为什么挂在这里】`chat()` 是两臂**共用的唯一**非流式入口。
+    # 挂在更下游（_call_ollama / _call_openai）会漏掉 provider 分支之外
+    # 的路径；挂在更上游（各 stage 的调用点）则要在每处保证权重一致，
+    # 那本身就成了新的不对称来源 —— 而本实验要测的恰恰是不对称。
+    #
+    # 【为什么在补救链之前】注入必须模仿"真实缺陷"的完整后果。真实的
+    # 空答会先经过 llm_client 的三级补救链、补救失败才落到评测层。
+    # 但补救链是**反应式**的：它自己要再花一次完整推理。若注入点放在
+    # 补救之后，就等于假设"缺陷永远救不回来"，会高估偏差。放在这里
+    # 则直接返回，等价于"连补救都没触发的那类缺陷"（如 reasoning_trace
+    # 标签那次：内容非空但语义全废，补救链根本不认为需要救）。
+    #
+    # ⚠️ 必须用 `is not None`：注入成功时返回的就是空字符串 `""`，
+    #    真值判断会把"注入成功"误读为"未注入"。
+    _fault = _fault_inject.maybe_inject(stage)
+    if _fault is not None:
+        return _fault
+
     cfg = _resolve_cfg(stage, overrides)
     provider = cfg["provider"]
     common = dict(

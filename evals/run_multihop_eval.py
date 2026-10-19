@@ -158,6 +158,7 @@ from src.configs.models_config import (  # noqa: E402
     get_stage_config, override_stage,
 )
 from src.configs.prompts import build_summary_system  # noqa: E402
+from src.core import fault_injection as _fault_inject  # noqa: E402
 from src.core.llm_client import chat as llm_chat  # noqa: E402
 from src.pipeline.evidence import build_evidence_block, build_user_message  # noqa: E402
 from src.rag import answerability as rag_ans  # noqa: E402
@@ -958,6 +959,13 @@ def main() -> int:
     # 三臂就不再是独立对照（实测 L1 命中会直接 0ms 白拿上一 arm 的答案）。
     r = LayeredRetriever(qa_cache=None, enable_l3=False)
     print(f"[eval] {len(cases)} 题 | arms={args.arms} | MAX_HOP={MAX_HOP}")
+
+    # 注入会改变结论，必须在日志里**显眼**留痕：几个月后翻日志时，
+    # 要能一眼判断某份产出是否被注入过（文件名未必带标记）。
+    if _fault_inject.enabled():
+        print(f"\n{'!' * 88}")
+        print(_fault_inject.banner())
+        print(f"{'!' * 88}\n")
     print("[eval] 已禁用 L1/L3（避免 arm 之间通过缓存互相污染）")
     r.warmup(verbose=False)
 
@@ -1035,6 +1043,28 @@ def main() -> int:
     outp = Path(args.out)
     outp.parent.mkdir(parents=True, exist_ok=True)
     outp.write_text(json.dumps(rows, ensure_ascii=False, indent=1))
+
+    # ════════════════════════════════════════════════════════════════
+    # 故障注入统计：与结果**同时**落盘，否则事后无法核对
+    # ════════════════════════════════════════════════════════════════
+    # 【为什么必须单独落盘而不只打日志】
+    # 这份统计是注入实验的"仪器读数"：要用**实测**注入率去对预测公式
+    # `1-(1-p)^k`，而不是用设定的 `FAULT_P`（有限样本下两者有偏差，
+    # 把采样误差算到机制头上会得出错误结论）。日志会被续跑追加覆盖、
+    # 也不便程序化读取，所以必须落成 JSON。
+    #
+    # 另外 `calls_by_stage` 能验证一个前提：注入是否真的均匀落在各
+    # stage 上。若某 stage 被系统性多注入，臂间差值就不再只由调用次数
+    # 比决定，整个推导失效。
+    if _fault_inject.enabled():
+        fstat = _fault_inject.stats()
+        fp = outp.with_suffix(".faultstats.json")
+        fp.write_text(json.dumps(fstat, ensure_ascii=False, indent=1))
+        print(f"\n[fault] 注入统计已存 {fp}")
+        print(f"[fault] 设定 p={fstat['fault_p']}  实测 p="
+              f"{fstat['observed_p']:.4f}  "
+              f"({fstat['hits_total']}/{fstat['calls_total']} 次调用)")
+
     if args.repeat > 1:
         _variance_report(rows, arm_names, args.repeat)
     _report(rows, arm_names)
