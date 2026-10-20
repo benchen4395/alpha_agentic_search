@@ -1066,8 +1066,38 @@ def main() -> int:
     if _fault_inject.enabled():
         fstat = _fault_inject.stats()
         fp = outp.with_suffix(".faultstats.json")
-        fp.write_text(json.dumps(fstat, ensure_ascii=False, indent=1))
-        print(f"\n[fault] 注入统计已存 {fp}")
+
+        # ════════════════════════════════════════════════════════════
+        # 【无操作续跑不得覆盖既有读数】
+        # ════════════════════════════════════════════════════════════
+        # 踩过的坑：全部 232 行已完成时 `--out` 指向同一个文件，本脚本
+        # 会 resume 后一个题都不跑、直接落盘统计 —— 于是把上一次真实
+        # 跑次的 `by_arm` / `hits_by_stage` 覆盖成 `0/0 次调用`。
+        # 而 sidecar 是注入实验唯一的仪器读数（逐行 `llm` 只有总调用
+        # 数，没有"落在哪个 stage、中没中招"），一旦覆盖就永久丢失，
+        # 事后无法用实测注入率去校准 `1-(1-p)^k`。
+        #
+        # 判据：本轮调用数相对题数少到不可能真正跑过（<0.5 次/题）。
+        # 此时若旧 sidecar 记录了更多调用，说明旧的是真跑次，保留它，
+        # 把本轮零散调用另存为 `.noop.json` 以免彻底丢弃。
+        n_rows = len(rows)
+        if fp.exists() and n_rows and fstat["calls_total"] < 0.5 * n_rows:
+            try:
+                old = json.loads(fp.read_text())
+            except Exception:
+                old = None
+            if old and old.get("calls_total", 0) > fstat["calls_total"]:
+                noop = fp.with_suffix(".noop.json")
+                noop.write_text(json.dumps(fstat, ensure_ascii=False, indent=1))
+                print(f"\n[fault] ⚠️ 本轮近乎零调用（{fstat['calls_total']} 次 / "
+                      f"{n_rows} 行）= 无操作续跑。")
+                print(f"[fault] 保留既有读数（{old['calls_total']} 次调用，"
+                      f"p={old.get('fault_p')}），本轮另存 {noop.name}")
+                fstat = old
+                fp = None
+        if fp is not None:
+            fp.write_text(json.dumps(fstat, ensure_ascii=False, indent=1))
+            print(f"\n[fault] 注入统计已存 {fp}")
         print(f"[fault] 设定 p={fstat['fault_p']}  实测 p="
               f"{fstat['observed_p']:.4f}  "
               f"({fstat['hits_total']}/{fstat['calls_total']} 次调用)")
