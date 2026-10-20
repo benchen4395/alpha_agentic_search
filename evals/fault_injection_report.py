@@ -49,11 +49,29 @@ p=5% → Δ=-25.9pp。
 from __future__ import annotations
 
 import json
+import time
 from math import comb, sqrt
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUTDIR = ROOT / "evals/out/fault_injection"
+
+# 多久没写过就不算"在跑"。
+# GAIA 单题最慢约 2 分钟（claude 的 P90 接近 100s，最差 116s），
+# 取 15 分钟 ≈ 7 倍最慢单题，足以容忍 429 退避与长尾，又不会把
+# 已死的任务挂成"运行中"让人空等。
+STALE_MIN = 15.0
+
+# 不纳入报告的跑次。
+# 【为什么要显式列出而不是删文件】删了就没人知道曾经跑过、为什么不用，
+# 下一个人会重跑一遍。列在这里并写明理由，是可审计的"决定"而非"遗漏"。
+#
+# qwen3:4b-instruct —— 零注入准确率仅 8.6%，地板效应太强：注入前后
+# 都几乎全错，翻转空间被压没了，η 的分母接近 0，读数没有意义。
+# 已决定不进附录，跑到 130/232 时主动终止。
+EXCLUDED = (
+    "qwen3-4b-instruct",
+)
 
 # 未注入的基线：同模型、同题集、同代码，FAULT_P=0。
 # 【为什么必须有它】注入实验测的是"注入**额外**造成多少偏差"。
@@ -171,7 +189,9 @@ def main() -> int:
 
     rowsout = []
     for f in sorted(OUTDIR.glob("gaia_fault_p*.json")):
-        if f.name.endswith(".faultstats.json"):
+        if f.name.endswith((".faultstats.json", ".noop.json")):
+            continue
+        if any(s in f.name for s in EXCLUDED):
             continue
         rows = json.loads(f.read_text())
         fs_path = f.with_suffix(".faultstats.json")
@@ -182,8 +202,31 @@ def main() -> int:
         # 恒为 0、残差等于实测值、η 恒为 0 —— 表格看起来正常，数字全是
         # 垃圾，还会把半成品误判为「机制被证伪」。
         if not fs_path.exists():
+            # ⚠️⚠️ 【sidecar 缺失 ≠ 还在跑】
+            # 踩过的坑：claude-opus-5 被 429 熔断中止，197 行里只有 48 行
+            # 有效、149 行是故障行，进程早已死亡 —— 报告却显示「⏳ 运行中」，
+            # 读表的人会一直等一个永远不会完成的任务。
+            #
+            # sidecar 只在**跑完**时落盘，所以缺失有三种成因，必须用证据
+            # 区分，不能默认最乐观的那个：
+            #   1. 真的在跑      → 文件在近期还被写过
+            #   2. 熔断/中止     → 故障行占比高，且文件已久未更新
+            #   3. 跑崩          → 文件久未更新但故障行不多
             nok = sum(1 for r in rows if not r.get("err"))
-            print(f"  {f.name}: ⏳ 运行中（{nok}/232 行，faultstats 未落盘），跳过")
+            nerr = len(rows) - nok
+            age_min = (time.time() - f.stat().st_mtime) / 60
+            err_rate = nerr / len(rows) if rows else 0.0
+
+            if age_min < STALE_MIN:
+                print(f"  {f.name}: ⏳ 运行中（{nok}/232 行有效，"
+                      f"{age_min:.0f} 分钟前仍在写），跳过")
+            elif err_rate > 0.3:
+                print(f"  {f.name}: 🛑 已中止（仅 {nok}/232 行有效，"
+                      f"{nerr} 行故障 = {err_rate:.0%}，"
+                      f"停写 {age_min:.0f} 分钟）—— 需补跑，勿等")
+            else:
+                print(f"  {f.name}: ⚠️ 疑似跑崩（{nok}/232 行有效，"
+                      f"停写 {age_min:.0f} 分钟，无 faultstats）—— 需确认，勿等")
             continue
         fs = json.loads(fs_path.read_text())
 
