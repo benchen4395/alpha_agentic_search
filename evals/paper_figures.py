@@ -343,15 +343,6 @@ def figure2(n_boot=2000):
     dhi = [r["d_hi"] - r["delta"] for r in res]
     preds = [r["pred"] for r in res]
     ax2.axhspan(-band, band, color="0.88", zorder=0, lw=0)
-    # 噪声底不写字标注，直接做成图例项。
-    # 【为什么】试过贴边放文字：放上边压住实测线，放下边压住预测线尾部，
-    # 放左右又和图例打架 —— 图里没有一块空地能容下两行字。而图例是
-    # matplotlib 自己排版、自动避让的，塞进去零风险，且读者能在图例里
-    # 一次性对上「灰带 = 噪声底」这个映射，比在图内找标注更快。
-    from matplotlib.patches import Patch
-    nf_handle = Patch(facecolor="0.88", edgecolor="none",
-                      label=f"run-to-run noise floor  ±{band:.1f}pp\n"
-                            f"({nf_src}, n={nf_n})")
     ax2.axhline(0, color="black", lw=0.8, zorder=1)
     ax2.plot(ps, preds, "s--", color="0.55", lw=1.0, markersize=4,
              label="predicted (call-count\namplification)", zorder=2)
@@ -360,16 +351,24 @@ def figure2(n_boot=2000):
     ax2.set_xlabel("injected fault rate p (%, measured)")
     ax2.set_ylabel("Δ accuracy, AL − BL (pp)")
     ax2.set_title("(b) measured vs predicted")
-    # 图例放左下角：三个实测点都在 p>0.5%、Δ>−0.5，左下是唯一
-    # 全程无数据点的角落（预测线在 p<2% 时才落到 −7 以下）。
-    ax2.legend(handles=[ax2.get_legend_handles_labels()[0][1],
-                        ax2.get_legend_handles_labels()[0][0],
-                        nf_handle],
-               labels=[ax2.get_legend_handles_labels()[1][1],
-                       ax2.get_legend_handles_labels()[1][0],
-                       nf_handle.get_label()],
-               loc="lower left", frameon=True, framealpha=0.95,
-               handletextpad=0.5, borderpad=0.35, labelspacing=0.45)
+    # 图例放左下：预测线在 p<2.5 时不低于 −14，而左下角 y<−18 全空。
+    ax2.legend(loc="lower left", frameon=True, framealpha=0.95,
+               handletextpad=0.4, borderpad=0.3, labelspacing=0.4)
+
+    # 【布局】给顶部留出专用空白区放噪声底文字。
+    # 踩过的坑：贴边放文字试了四个角——上压实测线误差棒、下压预测线
+    # 尾部（p=4.8 时到 −25）、左右撞图例；改成图例项后虽然没有重叠，
+    # 但增大后的图例把预测线遮掉了半边。根因是图里根本没有空地，
+    # 所以不腾空间而是挪字是徒劳的。宁可浪费一点纵轴，也要让
+    # 灰带、实测点、预测线、标注四者互不遮挡 —— 这张图的全部信息
+    # 就是这四者的空间关系。
+    ymax = max(max(np.array(ds) + np.array(dhi)), max(ds)) 
+    ax2.set_ylim(top=ymax + 4.2)
+    ax2.text(0.02, 0.985,
+             f"noise floor  ±{band:.1f}pp  "
+             f"({nf_src}, n={nf_n})",
+             transform=ax2.transAxes, fontsize=5.8, color="0.3",
+             va="top", ha="left")
 
     out = os.path.join(FIGDIR, "fig2_eta_vs_p.pdf")
     fig.savefig(out)
