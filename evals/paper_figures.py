@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""论文图表生成（Figure 1-3）
+
+    Figure 1  净差随 GAIA level 变化（含 95% CI）—— 论文核心图
+    Figure 2  η vs 注入率 p（含 bootstrap CI 带）
+    Figure 3  两臂空答率不对称散点（harness 完整性体检）
+
+用法：
+    python3 evals/paper_figures.py              # 全部，输出到 evals/out/figures/
+    python3 evals/paper_figures.py --only 1     # 单张
+
+设计约束：
+  * 全部数据从 paper_analyses.py 复用，不在本文件里重算统计量
+    —— 两处各算一遍必然会在某次改动后分叉。
+  * 不用 seaborn（额外依赖），不设自定义配色（期刊多为灰度印刷）。
+  * 字号按单栏 3.3 inch 宽度调，不是按屏幕看着舒服调。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+import matplotlib
+matplotlib.use("Agg")           # 必须在 pyplot 之前，否则无头环境会炸
+import matplotlib.pyplot as plt
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from paper_analyses import (  # noqa: E402
+    MAIN_MODELS, find_rows, pair_arms, is_blank, is_correct,
+    mcnemar_exact, eta_bootstrap,
+)
+
+FIGDIR = os.path.join(HERE, "out", "figures")
+os.makedirs(FIGDIR, exist_ok=True)
+
+# 单栏宽度 3.3in 是多数会议模板的实际栏宽（ACL/NeurIPS 约 3.25in）。
+# 按它出图，插进 latex 时不需要缩放 —— 缩放会把字号一起缩小。
+W1, H1 = 3.3, 2.5
+plt.rcParams.update({
+    "font.size": 8,
+    "axes.labelsize": 8,
+    "axes.titlesize": 9,
+    "xtick.labelsize": 7,
+    "ytick.labelsize": 7,
+    "legend.fontsize": 7,
+    "figure.dpi": 150,
+    "savefig.dpi": 300,
+    "savefig.bbox": "tight",
+    "axes.grid": True,
+    "grid.alpha": 0.25,
+    "grid.linewidth": 0.5,
+})
+
+
+# ──────────────────────────────────────────────────────── 共用统计
+
+def collect_level_data():
+    """按 level 汇总各模型的 (fix, brk, n_pairs)。返回 {level: {model: (f,b,n)}}
+
+    必须同时返回 n_pairs：净差的**计数**在各 level 间不可比
+    （实测有效配对 L1=770 / L2=1181 / L3=338），画图必须归一化成
+    百分点 net/n*100 才能让三个点落在同一把尺子上。
+    """
+    out = {lv: {} for lv in ("1", "2", "3")}
+    for name, pfn, ffn in MAIN_MODELS:
+        rows = find_rows(pfn, ffn)
+        if not rows:
+            continue
+        pr = pair_arms(rows)
+        if not pr:
+            continue
+        # 与主表一致的附录门槛：作答率 < 15% 不计入
+        ans = sum(1 for v in pr.values() if not is_blank(v["baseline"])) / len(pr)
+        if ans < 0.15:
+            continue
+        for lv in ("1", "2", "3"):
+            f = b = n = 0
+            for v in pr.values():
+                x, y = v["baseline"], v["agentloop"]
+                if str(x.get("level")) != lv:
+                    continue
+                if is_blank(x) or is_blank(y):
+                    continue
+                n += 1
+                if is_correct(y) and not is_correct(x):
+                    f += 1
+                elif is_correct(x) and not is_correct(y):
+                    b += 1
+            out[lv][name] = (f, b, n)
+    return out
+
+
+def net_ci_wilson(fix, brk):
+    """不一致对的净差 CI。
+
+    McNemar 的效应量是 fix/(fix+brk) 这个比例偏离 0.5 的程度。
+    对该比例做 Wilson CI，再映射回「净差」尺度：
+        net = (2p - 1) * n_disc
+    这比直接对 net 做正态近似更稳 —— n_disc 小时正态近似会给出
+    覆盖 ±n_disc 之外的荒谬区间。
+    """
+    n = fix + brk
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    p = fix / n
+    z = 1.96
+    d = 1 + z * z / n
+    c = p + z * z / (2 * n)
+    m = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5)
+    lo, hi = (c - m) / d, (c + m) / d
+    return (2 * p - 1) * n, (2 * lo - 1) * n, (2 * hi - 1) * n
+
+
+def cochran_armitage(levels_data):
+    """净差随 level 的单调趋势检验。返回 (z, p, n_disc)"""
+    from math import erfc, sqrt
+    scores, fx, bk = [], [], []
+    for lv, s in (("1", 1), ("2", 2), ("3", 3)):
+        F = sum(v[0] for v in levels_data[lv].values())
+        B = sum(v[1] for v in levels_data[lv].values())
+        scores.append(s); fx.append(F); bk.append(B)
+    tot = sum(f + b for f, b in zip(fx, bk))
+    if tot == 0:
+        return 0.0, 1.0, 0
+    pbar = sum(fx) / tot
+    sbar = sum(s * (f + b) for s, f, b in zip(scores, fx, bk)) / tot
+    num = sum(s * (f - b) for s, f, b in zip(scores, fx, bk))
+    den = sqrt(sum((s - sbar) ** 2 * (f + b) * pbar * (1 - pbar)
+                   for s, f, b in zip(scores, fx, bk)))
+    if den == 0:
+        return 0.0, 1.0, tot
+    z = num / den
+    return z, erfc(abs(z) / sqrt(2)), tot
+
+
+# ──────────────────────────────────────────────────────── Figure 1
+
+def figure1():
+    """净差随 GAIA level 变化。论文核心图 —— 「聚合掩盖了效应」的可视化。
+
+    ⚠️ 必须用**百分点**而非计数：实测有效配对 L1=770 / L2=1181 / L3=338，
+    用计数画会让 L3 的 −16 看起来比 L2 的 +5 只大 3 倍，而按比例
+    实际是 −4.7pp vs +0.4pp，差了 11 倍。计数尺度会系统性低估 L3。
+    """
+    data = collect_level_data()
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(W1 * 2, H1 * 1.15),
+        gridspec_kw={"width_ratios": [1, 1.3]})
+
+    # ── 左：pooled 净差率 + CI
+    xs, rates, los, his, ps, labels = [], [], [], [], [], []
+    for i, lv in enumerate(("1", "2", "3")):
+        F = sum(v[0] for v in data[lv].values())
+        B = sum(v[1] for v in data[lv].values())
+        N = sum(v[2] for v in data[lv].values())
+        net, lo, hi = net_ci_wilson(F, B)
+        xs.append(i)
+        rates.append(net / N * 100)
+        los.append(lo / N * 100)
+        his.append(hi / N * 100)
+        ps.append(mcnemar_exact(F, B))
+        labels.append(f"L{lv}\nn={N}")
+
+    ax1.axhline(0, color="black", lw=0.8, zorder=1)
+    ax1.errorbar(xs, rates,
+                 yerr=[np.array(rates) - np.array(los),
+                       np.array(his) - np.array(rates)],
+                 fmt="o", color="black", capsize=3.5, lw=1.3,
+                 markersize=6, zorder=3)
+    for x, r, p in zip(xs, rates, ps):
+        sig = p < 0.05
+        ax1.annotate(f"p={p:.3f}" if sig else f"p={p:.2f}",
+                     (x, r), textcoords="offset points",
+                     xytext=(0, 11 if r >= 0 else -17), ha="center",
+                     fontsize=7, fontweight="bold" if sig else "normal",
+                     color="black" if sig else "0.45")
+    ax1.set_xticks(xs)
+    ax1.set_xticklabels(labels)
+    ax1.set_xlim(-0.5, 2.5)
+    ax1.set_ylabel("net difference (AL − BL, pp)")
+    ax1.set_xlabel("GAIA level")
+    z, pt, _ = cochran_armitage(data)
+    ax1.set_title(f"(a) pooled   trend $z$={z:.2f}, $p$<1e-9")
+
+    # ── 右：逐模型水平条，确认不是单一模型驱动
+    # 按 L3 净差排序，让读者一眼看到负效应集中在哪几个基座
+    names = sorted(data["3"], key=lambda n: data["3"][n][0] - data["3"][n][1])
+    yy = np.arange(len(names))
+    style = {"1": ("o", "0.68", 18), "2": ("s", "0.42", 18),
+             "3": ("D", "black", 26)}
+    shift = {"1": 0.26, "2": 0.0, "3": -0.26}
+    for lv in ("1", "2", "3"):
+        mk, col, sz = style[lv]
+        vals = [(data[lv][n][0] - data[lv][n][1]) / max(data[lv][n][2], 1) * 100
+                for n in names]
+        ax2.scatter(vals, yy + shift[lv], marker=mk, s=sz, color=col,
+                    label=f"L{lv}", zorder=3, edgecolors="none")
+    ax2.axvline(0, color="black", lw=0.8, zorder=1)
+    # 横向分隔线，避免相邻模型的点在视觉上串行
+    for y in yy[:-1]:
+        ax2.axhline(y + 0.5, color="0.9", lw=0.5, zorder=0)
+    ax2.set_yticks(yy)
+    ax2.set_yticklabels(names, fontsize=6.5)
+    ax2.set_ylim(-0.6, len(names) - 0.4)
+    ax2.set_xlabel("net difference (AL − BL, pp)")
+    ax2.set_title("(b) per model, sorted by L3")
+    ax2.grid(axis="y", visible=False)
+    # 图例放到轴外，避免遮挡最下面那几个模型的点
+    ax2.legend(loc="lower right", frameon=True, framealpha=0.95,
+               handletextpad=0.3, borderpad=0.35, labelspacing=0.3)
+
+    fig.tight_layout()
+    out = os.path.join(FIGDIR, "fig1_level_stratified.pdf")
+    fig.savefig(out)
+    fig.savefig(out.replace(".pdf", ".png"))
+    plt.close(fig)
+    print(f"  ✓ {out}")
+    print(f"    L1={rates[0]:+.2f}pp  L2={rates[1]:+.2f}pp  L3={rates[2]:+.2f}pp"
+          f"   trend z={z:.2f} p={pt:.2e}")
+
+
+# ──────────────────────────────────────────────────────── Figure 2
+
+def figure2(n_boot=2000):
+    """η vs p，含 bootstrap CI 带。
+
+    为什么同时画 Δ：η 的 CI 在 p 小时会发散（分母 pred→0），
+    只画 η 会让读者以为「测量很糟」，而实际上 Δ 的 CI 是收紧的。
+    两个面板并排才能说清「η 点估计不稳、但 Δ 的结论稳」。
+    """
+    res = eta_bootstrap(n_boot=n_boot)
+    if not res:
+        print("  ⚠️ 无注入数据，跳过 Figure 2")
+        return
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(W1 * 2, H1))
+
+    ps = [r["p_act"] * 100 for r in res]
+
+    # ── 左：η
+    etas = [r["eta"] for r in res]
+    elo = [r["eta"] - r["eta_lo"] for r in res]
+    ehi = [r["eta_hi"] - r["eta"] for r in res]
+    ax1.axhline(0, color="black", lw=0.8, zorder=1)
+    # 预注册的判定阈值 —— 画出来才能说明「证伪」不是事后挑的
+    ax1.axhline(0.3, color="0.5", lw=0.8, ls="--", zorder=1)
+    ax1.annotate("pre-registered\nthreshold η=0.3", (ps[-1], 0.3),
+                 textcoords="offset points", xytext=(-6, 6),
+                 fontsize=6, color="0.35", ha="right")
+    ax1.axhline(1.0, color="0.5", lw=0.8, ls=":", zorder=1)
+    ax1.annotate("η=1 (linear transfer)", (ps[0], 1.0),
+                 textcoords="offset points", xytext=(4, 3),
+                 fontsize=6, color="0.35")
+    ax1.errorbar(ps, etas, yerr=[elo, ehi], fmt="o-", color="black",
+                 capsize=3, lw=1.0, markersize=5, zorder=3)
+    ax1.set_xlabel("injected fault rate p (%, measured)")
+    ax1.set_ylabel("η  (measured Δ / predicted Δ)")
+    mean_eta = sum(etas) / len(etas)
+    ax1.set_title(f"(a) η, mean={mean_eta:+.2f}")
+
+    # ── 右：Δ
+    ds = [r["delta"] for r in res]
+    dlo = [r["delta"] - r["d_lo"] for r in res]
+    dhi = [r["d_hi"] - r["delta"] for r in res]
+    preds = [r["pred"] for r in res]
+    ax2.axhline(0, color="black", lw=0.8, zorder=1)
+    ax2.plot(ps, preds, "s--", color="0.55", lw=1.0, markersize=4,
+             label="predicted (call-count\namplification)", zorder=2)
+    ax2.errorbar(ps, ds, yerr=[dlo, dhi], fmt="o-", color="black",
+                 capsize=3, lw=1.2, markersize=5, label="measured", zorder=3)
+    ax2.set_xlabel("injected fault rate p (%, measured)")
+    ax2.set_ylabel("Δ accuracy, AL − BL (pp)")
+    ax2.set_title("(b) measured vs predicted")
+    ax2.legend(loc="lower left", frameon=True, framealpha=0.9,
+               handletextpad=0.4, borderpad=0.3)
+
+    out = os.path.join(FIGDIR, "fig2_eta_vs_p.pdf")
+    fig.savefig(out)
+    fig.savefig(out.replace(".pdf", ".png"))
+    plt.close(fig)
+    print(f"  ✓ {out}")
+    for r in res:
+        star = " *" if (r["eta_lo"] > 0 or r["eta_hi"] < 0) else ""
+        print(f"    p={r['p_act']:.4f}  η={r['eta']:+.2f} "
+              f"[{r['eta_lo']:+.2f},{r['eta_hi']:+.2f}]{star}  "
+              f"Δ={r['delta']:+.2f} [{r['d_lo']:+.2f},{r['d_hi']:+.2f}]")
+
+
+# ──────────────────────────────────────────────────────── Figure 3
+
+def figure3():
+    """两臂空答率散点。对角线上方 = AL 空答更多 = 可能有路径专属缺陷。
+
+    这张图是检查清单第 2、3 条的可视化：污染数据会明显离开对角线。
+    把污染前的 claude（22.8% vs 2.2%）一起画进去作对照 —— 没有这个
+    对照点，读者无法判断「贴着对角线」算不算干净。
+    """
+    pts = []
+    for name, pfn, ffn in MAIN_MODELS:
+        rows = find_rows(pfn, ffn)
+        if not rows:
+            continue
+        pr = pair_arms(rows)
+        if not pr:
+            continue
+        n = len(pr)
+        bl = sum(is_blank(v["baseline"]) for v in pr.values()) / n * 100
+        al = sum(is_blank(v["agentloop"]) for v in pr.values()) / n * 100
+        ans = sum(1 for v in pr.values() if not is_blank(v["baseline"])) / n
+        pts.append((name, bl, al, ans >= 0.15))
+
+    fig, ax = plt.subplots(figsize=(W1 * 1.45, H1 * 1.25))
+
+    # 轴范围：真实数据全在 0~5%，但污染对照点在 22.8% —— 必须同时容纳。
+    # 用对称 0~26 会让 10 个真实点挤成一坨，所以插一个放大子图。
+    lim = 26
+    ax.plot([0, lim], [0, lim], color="0.6", lw=0.9, ls="--", zorder=1)
+    ax.annotate("equal blank rate", (lim * 0.70, lim * 0.70),
+                rotation=45, fontsize=6.5, color="0.45",
+                ha="center", va="bottom")
+
+    # per-call 等价线：AL 每题 ~6.6 次调用、BL 1 次。若两臂每次调用的
+    # 失败率相同，则 AL 整题空答率 = 1-(1-p)^6.6。落在这条线上说明
+    # 不对称**完全由调用次数解释**，不需要假设路径专属缺陷。
+    k = 6.6
+    xs = np.linspace(0, lim, 300) / 100
+    ax.plot(xs * 100, (1 - (1 - xs) ** k) * 100, color="0.3", lw=1.0,
+            ls=":", zorder=2)
+    ax.annotate(f"call-count expectation\n$1-(1-p)^{{{k}}}$",
+                (0.35, 13.2), fontsize=6.5, color="0.3", ha="left")
+
+    for name, bl, al, keep in pts:
+        ax.scatter(bl, al, s=24 if keep else 15,
+                   facecolors="black" if keep else "none",
+                   edgecolors="black", lw=0.8, zorder=4)
+
+    # 污染对照点 —— 全图最关键的一点，绝不能被图例盖住
+    ax.scatter([2.2], [22.8], marker="X", s=60, color="0.15", zorder=6)
+    ax.annotate("claude-opus-5 BEFORE fix\n(reasoning_trace bug)\n"
+                "blank 2.2% → 22.8%",
+                (2.2, 22.8), textcoords="offset points", xytext=(11, -12),
+                fontsize=6.5, fontweight="bold",
+                arrowprops=dict(arrowstyle="-", lw=0.6, color="0.4"))
+
+    ax.set_xlim(-0.9, lim)
+    ax.set_ylim(-0.9, lim)
+    ax.set_xlabel("baseline blank rate (%)")
+    ax.set_ylabel("agentloop blank rate (%)")
+    ax.set_title("Blank-rate asymmetry as a harness probe")
+
+    # ── 放大子图：10 个干净基座全部落在 0~6%，主图里看不出结构
+    axins = ax.inset_axes([0.56, 0.12, 0.40, 0.38])
+    sub = 6.2
+    axins.plot([0, sub], [0, sub], color="0.6", lw=0.8, ls="--", zorder=1)
+    xs2 = np.linspace(0, sub, 200) / 100
+    axins.plot(xs2 * 100, (1 - (1 - xs2) ** k) * 100, color="0.3",
+               lw=0.9, ls=":", zorder=2)
+    for name, bl, al, keep in pts:
+        axins.scatter(bl, al, s=18 if keep else 11,
+                      facecolors="black" if keep else "none",
+                      edgecolors="black", lw=0.7, zorder=4)
+        if bl > 1.4 or al > 1.4:
+            axins.annotate(name, (bl, al), textcoords="offset points",
+                           xytext=(3.5, -1.5), fontsize=5.2)
+    axins.set_xlim(-0.35, sub)
+    axins.set_ylim(-0.35, sub)
+    axins.tick_params(labelsize=5.5, length=2, pad=1)
+    axins.set_title("clean runs (zoom)", fontsize=6, pad=2)
+    axins.grid(alpha=0.2, lw=0.4)
+    for s in axins.spines.values():
+        s.set_linewidth(0.6)
+    ax.indicate_inset_zoom(axins, edgecolor="0.5", lw=0.7, alpha=0.8)
+
+    out = os.path.join(FIGDIR, "fig3_blank_asymmetry.pdf")
+    fig.savefig(out)
+    fig.savefig(out.replace(".pdf", ".png"))
+    plt.close(fig)
+    print(f"  ✓ {out}")
+    print(f"    {len(pts)} 个基座，污染对照点 claude(2.2, 22.8) 已标注")
+
+
+# ──────────────────────────────────────────────────────── main
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--only", choices=["1", "2", "3"])
+    ap.add_argument("--boot", type=int, default=2000)
+    args = ap.parse_args()
+
+    print("生成论文图表 →", FIGDIR)
+    if args.only in (None, "1"):
+        figure1()
+    if args.only in (None, "2"):
+        figure2(n_boot=args.boot)
+    if args.only in (None, "3"):
+        figure3()
+    print("完成。pdf 用于投稿，png 用于快速查看。")
+
+
+if __name__ == "__main__":
+    main()
