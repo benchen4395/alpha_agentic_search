@@ -95,10 +95,49 @@ FAULT_P: float = _env_float("FAULT_P", 0.0)
 FAULT_SEED: int = int(_env_float("FAULT_SEED", 20261019))
 
 # 故障形态：
-#   empty   返回空字符串 —— 模仿真实缺陷（被静默判错，不写 err 行）
-#   garbage 返回一段与问题无关的文本 —— 模仿"思维链内联进 content"
-#           这类污染（qwen3:4b 实测会让答案末行被 2000 字截断决掉头）
+#   empty     返回空字符串 —— 模仿真实缺陷（被静默判错，不写 err 行）
+#   garbage   返回一段与问题无关的文本 —— 模仿"思维链内联进 content"
+#             这类污染（qwen3:4b 实测会让答案末行被 2000 字截断决掉头）
+#   truncated 返回原回答的前 50% —— 模仿预算耗尽/流式中断
+#
+# 【为什么要 truncated：它是前两种模式问不出来的那个问题】
+# empty 和 garbage 都是 agent **可察觉**的故障：空串和"材料不足"都会
+# 让 loop 判定证据不够、触发再检索。这正是 p=0.05 档测到"超补偿"
+# （Δ=+7.33pp，CI 不含 0）的机制 —— 故障把 agent 推离了原本的错误路径。
+#
+# 但这留下一个它无法回答的问题：**超补偿是否依赖于故障可察觉？**
+# 若把故障换成"看起来完整、实则缺了后半段"，agent 会把残缺内容当作
+# 有效证据继续用下去，重试机制根本不会触发。
+#
+# 这两种故障对应现实中两类缺陷：
+#   可恢复（empty/garbage）  → 调用失败、返回空、格式明显损坏
+#   不可恢复（truncated）    → 预算耗尽截断、流式断连、上下文窗口溢出
+# 而本项目踩过的 5 个真实缺陷里，缺陷 5（思维链吃光 num_predict）恰好
+# 属于后者 —— 它返回的是"内容只剩 12 个字但格式完好"。
+#
+# 所以预注册的预期是：**truncated 下 η 应当显著高于 empty 下的 η**
+# （更接近线性传导 η≈1）。若实测 η 在两种模式下相同，说明超补偿与
+# 故障可察觉性无关，当前解释需要修正 —— 这是一个能证伪自己的设计。
 FAULT_MODE: str = (os.getenv("FAULT_MODE") or "empty").strip().lower()
+
+_VALID_MODES = {"empty", "garbage", "truncated"}
+if FAULT_MODE not in _VALID_MODES:
+    # 不静默回落：模式名拼错（比如 "truncate" 少个 d）会让整批数据
+    # 实际按 garbage 跑，而日志里的 banner 照常打印你写的那个名字 ——
+    # 这正是缺陷 6 那一类"代码写了但没生效"的错误。宁可立刻炸掉。
+    raise ValueError(
+        f"FAULT_MODE={FAULT_MODE!r} 不是合法模式，可选："
+        f"{sorted(_VALID_MODES)}。拼错模式名会让整批实验静默跑错形态。"
+    )
+
+# truncated 模式保留的比例。0.5 = 保留前一半。
+# 为什么是 0.5 而不是更激进的 0.1：截断得太狠，残缺内容会短到
+# 看起来就是异常（答案只剩几个字），agent 反而能察觉 —— 那就退化成
+# empty 模式，失去了"不可察觉"这个待检验的特性。
+# 实测锚点：缺陷 5 的污染样本里 content 从 ~50 字掉到 12 字（约 24%），
+# 而那一批的空答率是 27% —— 说明 24% 已经接近"可察觉"的边界。取 0.5
+# 留出安全余量。
+FAULT_TRUNC_KEEP: float = _env_float("FAULT_TRUNC_KEEP", 0.5)
 
 # 只对指定 stage 注入（逗号分隔，空=全部）。
 # 留这个口子是为了做"单侧打击"对照：真实缺陷 1/2/4 都只打击
@@ -120,6 +159,21 @@ _calls: Counter[str] = Counter()     # stage -> 总调用次数
 _hits: Counter[str] = Counter()      # stage -> 被注入次数
 _calls_arm: Counter[str] = Counter()  # arm -> 总调用次数
 _hits_arm: Counter[str] = Counter()   # arm -> 被注入次数
+
+# truncated 模式的专用计数。
+# 【为什么必须单独统计】短回答截一半可能变成空串或近空串，那就退化成
+# empty 模式 —— 而 truncated 实验的全部意义在于"故障不可察觉"。若有
+# 相当比例的注入实际退化成了 empty，两种模式的对比就失去了意义。
+# 所以这部分占比必须在报告里披露，不能埋掉。
+_trunc_applied: Counter[str] = Counter()  # n / src_chars / kept_chars
+_trunc_skipped: Counter[str] = Counter()  # empty_src / too_short
+
+# 短于这个长度的回答不截断（原样放行并计数）。
+# 取 40：GAIA 的正确答案多为短答案（人名/数字/日期），实测
+# `Answer:` 抽取出的短答案中位数约 10~20 字符。若对这类回答截半，
+# 剩下的几个字符既不像答案也不像残缺内容，agent 反而能察觉 ——
+# 那就不再是"不可察觉的故障"了。
+_MIN_TRUNC_LEN = 40
 
 # 当前所处的臂。必须是 thread-local：`run_multihop_eval.py` 用
 # ThreadPoolExecutor 并发跑题，若用普通全局变量，A 线程设的臂会被
@@ -156,14 +210,37 @@ def enabled() -> bool:
     return FAULT_P > 0.0
 
 
-def maybe_inject(stage: str) -> str | None:
+class _TruncateLater:
+    """哨兵：表示"这次调用中招了，但要先拿到真实回答再截断"。
+
+    【为什么 truncated 必须两阶段】empty/garbage 都能在**调用前**直接
+    造出来，但截断需要被截断的对象 —— 必须先真的调一次 LLM。
+
+    代价是 truncated 模式**不省钱**（照常付全额 token），这与 empty
+    模式不同。但这是正确性的必要代价：若用"返回一段固定的半截文本"
+    来伪造截断，就变成了 garbage 模式的变体，测不到"模型本来答对了、
+    被截断后答错"这个真正要测的因果链。
+    """
+    __slots__ = ()
+
+
+TRUNCATE_LATER = _TruncateLater()
+
+
+def maybe_inject(stage: str) -> str | _TruncateLater | None:
     """按概率决定是否注入故障。
 
-    返回 `None` 表示放行（调用方继续走真实 LLM 调用）；返回字符串
-    表示注入成功，调用方应**直接返回该字符串**，不要再调 LLM。
+    三种返回值，调用方必须分别处理：
+      * `None`              放行，继续走真实 LLM 调用
+      * `TRUNCATE_LATER`    中招且模式为 truncated —— 调用方应**正常调用
+                            LLM**，拿到结果后交给 `truncate()` 处理
+      * 其他字符串          中招，调用方直接返回它，不要再调 LLM
 
-    注意返回空字符串 `""` 也是"注入成功"，所以调用方必须用
-    `is not None` 判断，不能用真值判断 —— 这正是 `empty` 模式的要点。
+    ⚠️ 必须用 `is not None` 判断，不能用真值判断 —— `empty` 模式返回
+    的就是空字符串 `""`，真值判断会把"注入成功"误读为"未注入"。
+
+    ⚠️ 判 `TRUNCATE_LATER` 必须用 `is`，不能用 `==` —— 它是哨兵对象，
+    用 `==` 会在与字符串比较时走到 `str.__eq__` 而静默返回 False。
     """
     # 快速路径：未启用时不碰锁、不碰 RNG，保证正常跑次零开销且
     # 不扰动任何随机序列。
@@ -183,7 +260,44 @@ def maybe_inject(stage: str) -> str | None:
 
     if not hit:
         return None
-    return "" if FAULT_MODE == "empty" else _GARBAGE
+    if FAULT_MODE == "empty":
+        return ""
+    if FAULT_MODE == "truncated":
+        return TRUNCATE_LATER
+    return _GARBAGE
+
+
+def truncate(text: str) -> str:
+    """把真实回答截成前 `FAULT_TRUNC_KEEP` 比例。
+
+    【按字符切，不按 token 切】按 token 切需要引入 tokenizer，而不同
+    基座的 tokenizer 不同 —— 那会让"截断强度"在模型间不可比，又引入
+    一个新的不对称来源。按字符切虽然与真实的预算截断不完全等价，但
+    它在所有模型上是同一把尺子。
+
+    【不在边界做任何修补】真实的预算截断就是从中间硬断的：不补标点、
+    不回退到句子边界。刻意修补会让残缺内容"看起来更完整"，反而偏离
+    被模仿的真实缺陷。
+
+    【为什么要兜住短文本】若回答本就只有几个字，截一半后可能变成空串，
+    那就退化成 empty 模式了 —— 两种模式的区别（可察觉 vs 不可察觉）
+    会被悄悄抹掉。所以短于 `_MIN_TRUNC_LEN` 的回答原样放行，并单独
+    计数，报告里必须披露这部分占比。
+    """
+    if not text:
+        with _lock:
+            _trunc_skipped["empty_src"] += 1
+        return text
+    if len(text) < _MIN_TRUNC_LEN:
+        with _lock:
+            _trunc_skipped["too_short"] += 1
+        return text
+    keep = max(1, int(len(text) * FAULT_TRUNC_KEEP))
+    with _lock:
+        _trunc_applied["n"] += 1
+        _trunc_applied["src_chars"] += len(text)
+        _trunc_applied["kept_chars"] += keep
+    return text[:keep]
 
 
 def stats() -> dict:
@@ -198,6 +312,8 @@ def stats() -> dict:
         hits = dict(_hits)
         calls_arm = dict(_calls_arm)
         hits_arm = dict(_hits_arm)
+        tr_ap = dict(_trunc_applied)
+        tr_sk = dict(_trunc_skipped)
     tc = sum(calls.values())
     th = sum(hits.values())
 
@@ -212,7 +328,7 @@ def stats() -> dict:
             "observed_p": (h / c) if c else 0.0,
         }
 
-    return {
+    out = {
         "fault_p": FAULT_P,
         "fault_mode": FAULT_MODE,
         "fault_seed": FAULT_SEED,
@@ -227,6 +343,28 @@ def stats() -> dict:
         "by_arm": per_arm,
     }
 
+    # truncated 模式的退化披露。
+    # 【为什么必须披露】短回答不截断（原样放行），这意味着实际注入率
+    # 低于名义命中率。若不披露，读者会按 observed_p 去对预测公式，
+    # 而分母里包含了一批"命中但未生效"的调用 —— 会系统性高估容错能力。
+    if FAULT_MODE == "truncated":
+        ap = tr_ap.get("n", 0)
+        sk = sum(tr_sk.values())
+        src = tr_ap.get("src_chars", 0)
+        kept = tr_ap.get("kept_chars", 0)
+        out["truncation"] = {
+            "keep_ratio_config": FAULT_TRUNC_KEEP,
+            "min_len_threshold": _MIN_TRUNC_LEN,
+            "applied": ap,
+            "skipped": tr_sk,
+            # 有效注入率：真正被截断的 / 所有命中的。低于 0.9 就要警觉 ——
+            # 说明很多回答短到不足以截断，实验在退化成 empty 模式。
+            "effective_rate": (ap / (ap + sk)) if (ap + sk) else 0.0,
+            "mean_src_chars": (src / ap) if ap else 0.0,
+            "mean_kept_chars": (kept / ap) if ap else 0.0,
+        }
+    return out
+
 
 def banner() -> str:
     """启动横幅。注入是会改变结论的操作，必须在日志里**显眼**地留痕，
@@ -235,6 +373,9 @@ def banner() -> str:
     if not enabled():
         return ""
     tgt = ",".join(sorted(FAULT_STAGES)) if FAULT_STAGES else "ALL"
-    return (f"⚠️⚠️⚠️ 故障注入已启用：p={FAULT_P} mode={FAULT_MODE} "
+    extra = ""
+    if FAULT_MODE == "truncated":
+        extra = f" keep={FAULT_TRUNC_KEEP:.0%}"
+    return (f"⚠️⚠️⚠️ 故障注入已启用：p={FAULT_P} mode={FAULT_MODE}{extra} "
             f"stages={tgt} seed={FAULT_SEED} —— 本次产出**仅供方法论实验**，"
             f"不可用作模型能力结论")

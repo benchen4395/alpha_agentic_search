@@ -830,8 +830,16 @@ def chat(stage: str, messages: list[dict], **overrides: Any) -> str:
     #
     # ⚠️ 必须用 `is not None`：注入成功时返回的就是空字符串 `""`，
     #    真值判断会把"注入成功"误读为"未注入"。
+    #
+    # 【truncated 模式是两阶段的】它需要先拿到真实回答才能截断，所以
+    # `maybe_inject()` 返回哨兵 `TRUNCATE_LATER` 而不是成品字符串。
+    # 此时**必须正常走完 LLM 调用**，再把结果交给 `truncate()`。
+    # 代价是这个模式不省 token —— 但这是正确性的必要代价：若用一段
+    # 固定的半截文本伪造截断，就退化成 garbage 模式，测不到"模型本来
+    # 答对了、被截断后答错"这条真正要测的因果链。
     _fault = _fault_inject.maybe_inject(stage)
-    if _fault is not None:
+    _truncate_after = _fault is _fault_inject.TRUNCATE_LATER
+    if _fault is not None and not _truncate_after:
         return _fault
 
     cfg = _resolve_cfg(stage, overrides)
@@ -843,14 +851,23 @@ def chat(stage: str, messages: list[dict], **overrides: Any) -> str:
         extra=dict(cfg.get("extra") or {}),
     )
     if provider == "ollama":
-        return _call_ollama(**common, base_url=cfg.get("base_url") or None)
-    if provider == "openai":
-        return _call_openai(
+        _out = _call_ollama(**common, base_url=cfg.get("base_url") or None)
+    elif provider == "openai":
+        _out = _call_openai(
             **common,
             base_url=cfg.get("base_url") or "https://api.openai.com/v1",
             api_key_env=cfg.get("api_key_env") or "",
         )
-    raise ValueError(f"未知 provider: {provider}（当前仅支持 ollama / openai）")
+    else:
+        raise ValueError(f"未知 provider: {provider}（当前仅支持 ollama / openai）")
+
+    # 截断必须在补救链**之后**（即此处），而 empty/garbage 注入在补救链
+    # 之前。这不是不一致，而是两类缺陷的真实差异：
+    #   empty    连补救都不触发（内容非空但语义全废），或补救也救不回
+    #   truncate 补救链压根不认为需要救 —— 内容"看起来完整"
+    if _truncate_after:
+        return _fault_inject.truncate(_out)
+    return _out
 
 
 def complete(stage: str, prompt: str, **overrides: Any) -> str:
