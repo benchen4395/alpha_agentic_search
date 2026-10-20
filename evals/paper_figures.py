@@ -343,14 +343,15 @@ def figure2(n_boot=2000):
     dhi = [r["d_hi"] - r["delta"] for r in res]
     preds = [r["pred"] for r in res]
     ax2.axhspan(-band, band, color="0.88", zorder=0, lw=0)
-    # 标注位置：用轴坐标钉在顶部空白区。带内中段是实测线和误差棒的
-    # 地盘，任何贴边放置都会被交叉 —— 而"点在带内"是这张图唯一要传达
-    # 的信息，遮住它就等于白画。
-    ax2.text(0.46, 0.975,
-             f"run-to-run noise floor  ±{band:.1f}pp\n"
-             f"({nf_src}, n={nf_n})",
-             transform=ax2.transAxes, fontsize=6, color="0.3",
-             va="top", ha="left", linespacing=1.4)
+    # 噪声底不写字标注，直接做成图例项。
+    # 【为什么】试过贴边放文字：放上边压住实测线，放下边压住预测线尾部，
+    # 放左右又和图例打架 —— 图里没有一块空地能容下两行字。而图例是
+    # matplotlib 自己排版、自动避让的，塞进去零风险，且读者能在图例里
+    # 一次性对上「灰带 = 噪声底」这个映射，比在图内找标注更快。
+    from matplotlib.patches import Patch
+    nf_handle = Patch(facecolor="0.88", edgecolor="none",
+                      label=f"run-to-run noise floor  ±{band:.1f}pp\n"
+                            f"({nf_src}, n={nf_n})")
     ax2.axhline(0, color="black", lw=0.8, zorder=1)
     ax2.plot(ps, preds, "s--", color="0.55", lw=1.0, markersize=4,
              label="predicted (call-count\namplification)", zorder=2)
@@ -359,8 +360,16 @@ def figure2(n_boot=2000):
     ax2.set_xlabel("injected fault rate p (%, measured)")
     ax2.set_ylabel("Δ accuracy, AL − BL (pp)")
     ax2.set_title("(b) measured vs predicted")
-    ax2.legend(loc="lower left", frameon=True, framealpha=0.9,
-               handletextpad=0.4, borderpad=0.3)
+    # 图例放左下角：三个实测点都在 p>0.5%、Δ>−0.5，左下是唯一
+    # 全程无数据点的角落（预测线在 p<2% 时才落到 −7 以下）。
+    ax2.legend(handles=[ax2.get_legend_handles_labels()[0][1],
+                        ax2.get_legend_handles_labels()[0][0],
+                        nf_handle],
+               labels=[ax2.get_legend_handles_labels()[1][1],
+                       ax2.get_legend_handles_labels()[1][0],
+                       nf_handle.get_label()],
+               loc="lower left", frameon=True, framealpha=0.95,
+               handletextpad=0.5, borderpad=0.35, labelspacing=0.45)
 
     out = os.path.join(FIGDIR, "fig2_eta_vs_p.pdf")
     fig.savefig(out)
