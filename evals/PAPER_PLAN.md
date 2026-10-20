@@ -329,12 +329,19 @@ GAIA 是单一基准。2603.10044 报告了「效应跨域变号」的先例，
 - [x] `eta` η 的 bootstrap CI → `PAPER_ANALYSES.txt` §A
 - [x] `level` level 分层 McNemar → `PAPER_ANALYSES.txt` §B
 - [x] `cost` 成本表 → `PAPER_ANALYSES.txt` §C
-- [ ] `bugs` 五缺陷表补「净差变化」列 → 需查历史 commit 前后对比
-- [ ] **P0 确认 baseline 的 stage 标签** → 读 `run_multihop_eval.py`
-- [ ] **P0 分 stage 隔离注入实验** → 3 档 p × 116 题 × 2 臂
-- [ ] **P0 注入多模型化** → 至少 claude-opus-5 + qwen3:4b-instruct，p=0.05 单档
+- [x] `bugs` 缺陷表 → **六**缺陷表，已补「修复前/后净差」「空答率变化」两列
+      （`DATA_PROVENANCE.md` §六个已修缺陷，含检查清单）
+- [x] **P0 确认 baseline 的 stage 标签** → `_llm()` 硬编码 `stage="summary"`，
+      两臂各走 1 次；`calls_by_stage` 算术核对通过（841 = 116 + 725）
+- [🔄] **P0-1 stage-matched 注入** → 运行中（`run_fault_injection_p0.sh stage`）
+      `FAULT_STAGES=summary` ⇒ k_bl=k_al=1 ⇒ 预测Δ=0，已用 2 题冒烟验证
+      `by_arm={baseline:2, agentloop:2}`
+- [🔄] **P0-2 注入多模型化** → 运行中（`run_fault_injection_p0.sh models`）
+      claude-opus-5 / deepseek-v4-pro / ollama:qwen3:4b-instruct，p=0.05
 - [ ] P1 L3 扩样（BOUND / Telco-GAIA）
 - [ ] P1 `truncated` 注入模式 + 验证跑
 - [ ] P2 跨域验证（BCZ / LongMemEval）
 - [ ] P2 多种子 η 方差
-- [ ] Figure 1–3 绘制
+- [x] Figure 1–3 绘制 → `evals/paper_figures.py`，产出在 `out/figures/`
+      ⚠️ Fig1 用**百分点**不用计数：L1=770/L2=1181/L3=338 配对数差 3.5 倍，
+      计数尺度会把 L3 的幅度低估一个量级（−4.73pp vs L2 +0.42pp）
