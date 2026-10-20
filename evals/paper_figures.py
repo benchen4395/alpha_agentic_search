@@ -364,11 +364,11 @@ def figure2(n_boot=2000):
     # 就是这四者的空间关系。
     ymax = max(max(np.array(ds) + np.array(dhi)), max(ds)) 
     ax2.set_ylim(top=ymax + 4.2)
-    ax2.text(0.02, 0.985,
-             f"noise floor  ±{band:.1f}pp  "
-             f"({nf_src}, n={nf_n})",
+    # 分两行：单行写全会在右端顶到边框，"n=4)" 被截掉。
+    ax2.text(0.015, 0.985,
+             f"noise floor  ±{band:.1f}pp\n{nf_src}, n={nf_n}",
              transform=ax2.transAxes, fontsize=5.8, color="0.3",
-             va="top", ha="left")
+             va="top", ha="left", linespacing=1.35)
 
     out = os.path.join(FIGDIR, "fig2_eta_vs_p.pdf")
     fig.savefig(out)
