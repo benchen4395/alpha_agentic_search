@@ -225,6 +225,72 @@ def figure1():
           f"   trend z={z:.2f} p={pt:.2e}")
 
 
+# ──────────────────────────────────────────────────────── 噪声底
+
+# stage-matched 四档实测净差（计数）与各档有效配对数。
+# 这四档的设计注入量 k_bl = k_al = 1.00 → 预测 Δ ≡ 0，
+# 所以每一档测到的净差都是"真值为 0"条件下的一次抽样。
+# 【为什么能当噪声底用】它不是零注入，但注入对两臂**等量**，
+# 预测差为零，与零注入在"真值"这一点上等价。
+# 【为什么仍是临时值】n=4 个样本估标准差，自由度只有 3，
+# 区间本身很宽；run_noise_floor.sh 的 5 轮零注入落地后应替换。
+_STAGE_MATCHED_NETS = [
+    # (p, net_count, n_pairs)
+    (0.01,  0, 114),
+    (0.02, 13, 111),
+    (0.05,  5, 100),
+    (0.20,  3,  79),
+]
+
+NOISE_FLOOR_JSON = os.path.join(
+    HERE, "out", "noise_floor", "gaia_noisefloor_gpt-5-6-terra_x5.json")
+
+
+def noise_floor_pp():
+    """净差噪声底，单位=百分点。返回 (sd_pp, source, n_samples)。
+
+    优先用零注入多轮重复（run_noise_floor.sh）的实测分布；
+    没跑完就退回 stage-matched 四档。
+
+    ⚠️ 必须换算成**百分点**再求标准差：四档的有效配对数从 114 掉到 79
+    （高剂量档空答多、丢对多），直接对计数求 SD 会把"样本量变化"
+    混进"噪声"里。
+    """
+    try:
+        import json
+        rows = json.load(open(NOISE_FLOOR_JSON))
+        ok = [r for r in rows if not r.get("err")]
+        reps = {r.get("rep") for r in ok}
+        # 至少 3 轮、且每轮都接近跑满，才有资格顶替临时底。
+        # 门槛不能松：半轮数据的 SD 会被题目子集差异主导。
+        if len(reps) >= 3 and len(ok) >= 0.9 * 232 * len(reps):
+            from paper_analyses import pair_arms, is_blank, is_correct
+            nets = []
+            for rp in sorted(reps):
+                pr = pair_arms([r for r in ok if r.get("rep") == rp])
+                f = b = n = 0
+                for v in pr.values():
+                    x, y = v.get("baseline"), v.get("agentloop")
+                    if not x or not y or is_blank(x) or is_blank(y):
+                        continue
+                    n += 1
+                    if is_correct(y) and not is_correct(x):
+                        f += 1
+                    elif is_correct(x) and not is_correct(y):
+                        b += 1
+                if n:
+                    nets.append((f - b) / n * 100)
+            if len(nets) >= 3:
+                import statistics
+                return statistics.stdev(nets), "zero-injection repeats", len(nets)
+    except Exception:
+        pass
+
+    import statistics
+    nets = [net / n * 100 for _p, net, n in _STAGE_MATCHED_NETS]
+    return statistics.stdev(nets), "stage-matched tiers (interim)", len(nets)
+
+
 # ──────────────────────────────────────────────────────── Figure 2
 
 def figure2(n_boot=2000):
@@ -265,10 +331,26 @@ def figure2(n_boot=2000):
     ax1.set_title(f"(a) η, mean={mean_eta:+.2f}")
 
     # ── 右：Δ
+    # 【为什么必须在图上画出噪声带】p=0.05 档 Δ=+7.3pp、CI 不含 0，
+    # 曾据此写"高故障率下 agentloop 显著更好（超补偿）"。但同题集、
+    # 同模型、同种子、注入量都近零的四档之间，净差实测就有 ±10.9 的
+    # 波动 —— 那个 +7.3 整个落在带子里。不把带子画出来，读者只会
+    # 看到"CI 不含 0"，然后得出错误结论。
+    sd_pp, nf_src, nf_n = noise_floor_pp()
+    band = 1.96 * sd_pp
     ds = [r["delta"] for r in res]
     dlo = [r["delta"] - r["d_lo"] for r in res]
     dhi = [r["d_hi"] - r["delta"] for r in res]
     preds = [r["pred"] for r in res]
+    ax2.axhspan(-band, band, color="0.88", zorder=0, lw=0)
+    # 标注位置：用轴坐标钉在顶部空白区。带内中段是实测线和误差棒的
+    # 地盘，任何贴边放置都会被交叉 —— 而"点在带内"是这张图唯一要传达
+    # 的信息，遮住它就等于白画。
+    ax2.text(0.46, 0.975,
+             f"run-to-run noise floor  ±{band:.1f}pp\n"
+             f"({nf_src}, n={nf_n})",
+             transform=ax2.transAxes, fontsize=6, color="0.3",
+             va="top", ha="left", linespacing=1.4)
     ax2.axhline(0, color="black", lw=0.8, zorder=1)
     ax2.plot(ps, preds, "s--", color="0.55", lw=1.0, markersize=4,
              label="predicted (call-count\namplification)", zorder=2)
@@ -285,11 +367,18 @@ def figure2(n_boot=2000):
     fig.savefig(out.replace(".pdf", ".png"))
     plt.close(fig)
     print(f"  ✓ {out}")
+    print(f"    噪声底 ±{band:.1f}pp（{nf_src}, n={nf_n}, SD={sd_pp:.2f}）")
     for r in res:
         star = " *" if (r["eta_lo"] > 0 or r["eta_hi"] < 0) else ""
+        # CI 不含 0 但仍在噪声底内 —— 这正是需要被标出来的情形，
+        # 否则"统计显著"会被直接读成"真实效应"。
+        if abs(r["delta"]) <= band:
+            nf = "  ⚠️噪声内"
+        else:
+            nf = "  ✓超噪声底"
         print(f"    p={r['p_act']:.4f}  η={r['eta']:+.2f} "
               f"[{r['eta_lo']:+.2f},{r['eta_hi']:+.2f}]{star}  "
-              f"Δ={r['delta']:+.2f} [{r['d_lo']:+.2f},{r['d_hi']:+.2f}]")
+              f"Δ={r['delta']:+.2f} [{r['d_lo']:+.2f},{r['d_hi']:+.2f}]{nf}")
 
 
 # ──────────────────────────────────────────────────────── Figure 3
