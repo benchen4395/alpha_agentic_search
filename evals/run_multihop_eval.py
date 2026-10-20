@@ -143,6 +143,7 @@ try:
 except Exception:
     pass
 
+import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
@@ -252,7 +253,13 @@ def _llm(messages: list[dict], *, timeout: float | None = None) -> str:
     宁可让个别难题慢，也不要制造僵尸线程拖垮整轮。
     """
     tmo = LLM_TIMEOUT if timeout is None else timeout
-    fut = _LLM_POOL.submit(llm_chat, "summary", messages)
+    # 【必须显式传上下文】`submit()` 不会拷贝 contextvars —— 只有
+    # `asyncio.to_thread` / `copy_context().run` 才会。若直接 submit，
+    # 工作线程里 `fault_injection._ctx.get()` 会退回 default="unknown"，
+    # 于是 by_arm 计数全丢（这是 2026-10-20 实测到的第 6 个缺陷的表现）。
+    # 用 copy_context() 把主线程当前的臂绑定带进工作线程。
+    _ctx_copy = contextvars.copy_context()
+    fut = _LLM_POOL.submit(_ctx_copy.run, llm_chat, "summary", messages)
     try:
         return fut.result(timeout=tmo)
     except FuturesTimeout:

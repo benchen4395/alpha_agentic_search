@@ -61,6 +61,7 @@
 """
 from __future__ import annotations
 
+import contextvars
 import os
 import random
 import threading
@@ -123,7 +124,18 @@ _hits_arm: Counter[str] = Counter()   # arm -> 被注入次数
 # 当前所处的臂。必须是 thread-local：`run_multihop_eval.py` 用
 # ThreadPoolExecutor 并发跑题，若用普通全局变量，A 线程设的臂会被
 # B 线程读到，计数全错。
-_ctx = threading.local()
+# 【第 6 个缺陷（2026-10-20 发现）】这里原来用 threading.local()，导致
+# by_arm 永远是 {"unknown": ...}。原因不是 set_arm 没被调用，而是
+# `run_multihop_eval.py` 的 LLM 调用跑在 ThreadPoolExecutor（_LLM_POOL,
+# max_workers=4）里：set_arm() 在**主线程**设置，而 maybe_inject() 在
+# **工作线程**读取。threading.local 按线程隔离，工作线程看不到主线程的值。
+#
+# 后果：per-arm 读数（本实验的核心观测量）从未生效，三档 faultstats 的
+# by_arm 全部是 unknown。所幸论文主结论不依赖它（k 逐行取自 row["llm"]），
+# 但「两臂剂量是否可比」这个 P0 问题必须靠它回答，所以必须修。
+#
+# 修法：contextvars 会随线程池任务自动拷贝上下文，是正确的工具。
+_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("fault_arm", default="unknown")
 
 
 def set_arm(arm: str | None) -> None:
@@ -137,7 +149,7 @@ def set_arm(arm: str | None) -> None:
     冒烟测试实测：3 题共 21 次调用（baseline 3 次 + agentloop 18 次），
     混在一起是 3.5 次/行，这个数字对任何一臂都不成立。
     """
-    _ctx.arm = arm
+    _ctx.set(arm or "unknown")
 
 
 def enabled() -> bool:
@@ -161,7 +173,7 @@ def maybe_inject(stage: str) -> str | None:
         return None
 
     with _lock:
-        arm = getattr(_ctx, "arm", None) or "unknown"
+        arm = _ctx.get() or "unknown"
         _calls[stage] += 1
         _calls_arm[arm] += 1
         hit = _rng.random() < FAULT_P
