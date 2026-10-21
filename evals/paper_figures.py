@@ -12,7 +12,7 @@
 设计约束：
   * 全部数据从 paper_analyses.py 复用，不在本文件里重算统计量
     —— 两处各算一遍必然会在某次改动后分叉。
-  * 不用 seaborn（额外依赖），不设自定义配色（期刊多为灰度印刷）。
+  * 不用 seaborn（额外依赖），但**自备一套配色**（见 PALETTE）。
   * 字号按单栏 3.3 inch 宽度调，不是按屏幕看着舒服调。
 """
 
@@ -37,6 +37,36 @@ from paper_analyses import (  # noqa: E402
 
 FIGDIR = os.path.join(HERE, "out", "figures")
 os.makedirs(FIGDIR, exist_ok=True)
+
+# ──────────────────────────────────────────────────────── 配色
+
+# 【为什么自备配色而不用 matplotlib 默认 C0/C1/C2】
+# 默认循环色是按"相邻两色可区分"设计的，没考虑灰度转换。本文的图
+# 全部靠**语义**区分元素（实测/预测、难度层级、噪声/信号），语义
+# 必须映射到固定颜色，不能随绘制顺序漂移。
+#
+# 【仍然必须灰度可读】期刊很可能黑白印，而且审稿人常打印 PDF。
+# 所以每一组配色都额外保证：
+#   1. 明度单调 —— 转灰度后仍有梯度（L1 浅 → L3 深）
+#   2. 形状冗余 —— 颜色之外还用 marker 区分（o / s / ^）
+#   3. 线型冗余 —— 实测实线、预测虚线
+# 任何一项都足以单独承载信息，颜色只是加速读图。
+PALETTE = {
+    # 主数据：实测用蓝，预测用橙。这两色在常见色盲类型下都可分
+    # （避免红绿对立），且灰度后明度差明显。
+    "measured":  "#1f4e8c",   # 深蓝，实测值
+    "predicted": "#d9772b",   # 橙，模型预测值
+    # 噪声带：低饱和暖灰偏蓝，既不抢数据的视觉权重，
+    # 也不会在灰度下和网格线混在一起。
+    "noise":     "#c9d6e3",
+    # 难度层级：同色系递进。灰度后仍是浅→深，保持可读。
+    "L1": "#8fb8d8",
+    "L2": "#3d7ab5",
+    "L3": "#17375e",
+    # 阈值/参考线：中性灰，明确表达"这不是数据"。
+    "ref":       "#6b6b6b",
+    "zero":      "#2b2b2b",
+}
 
 # 单栏宽度 3.3in 是多数会议模板的实际栏宽（ACL/NeurIPS 约 3.25in）。
 # 按它出图，插进 latex 时不需要缩放 —— 缩放会把字号一起缩小。
@@ -167,19 +197,21 @@ def figure1():
         ps.append(mcnemar_exact(F, B))
         labels.append(f"L{lv}\nn={N}")
 
-    ax1.axhline(0, color="black", lw=0.8, zorder=1)
+    ax1.axhline(0, color=PALETTE["zero"], lw=0.8, zorder=1)
     ax1.errorbar(xs, rates,
                  yerr=[np.array(rates) - np.array(los),
                        np.array(his) - np.array(rates)],
-                 fmt="o", color="black", capsize=3.5, lw=1.3,
+                 fmt="o", color=PALETTE["measured"], capsize=3.5, lw=1.3,
                  markersize=6, zorder=3)
     for x, r, p in zip(xs, rates, ps):
         sig = p < 0.05
+        # 显著的 p 用实测色加粗，不显著的退成中性灰：颜色本身就在
+        # 传达"这个数值该不该被当真"，省掉读者回查阈值的动作。
         ax1.annotate(f"p={p:.3f}" if sig else f"p={p:.2f}",
                      (x, r), textcoords="offset points",
                      xytext=(0, 11 if r >= 0 else -17), ha="center",
                      fontsize=7, fontweight="bold" if sig else "normal",
-                     color="black" if sig else "0.45")
+                     color=PALETTE["measured"] if sig else PALETTE["ref"])
     ax1.set_xticks(xs)
     ax1.set_xticklabels(labels)
     ax1.set_xlim(-0.5, 2.5)
@@ -192,8 +224,9 @@ def figure1():
     # 按 L3 净差排序，让读者一眼看到负效应集中在哪几个基座
     names = sorted(data["3"], key=lambda n: data["3"][n][0] - data["3"][n][1])
     yy = np.arange(len(names))
-    style = {"1": ("o", "0.68", 18), "2": ("s", "0.42", 18),
-             "3": ("D", "black", 26)}
+    # marker 与颜色**同时**区分层级：灰度打印时靠 marker，彩色时靠色相。
+    style = {"1": ("o", PALETTE["L1"], 18), "2": ("s", PALETTE["L2"], 18),
+             "3": ("D", PALETTE["L3"], 26)}
     shift = {"1": 0.26, "2": 0.0, "3": -0.26}
     for lv in ("1", "2", "3"):
         mk, col, sz = style[lv]
@@ -201,10 +234,10 @@ def figure1():
                 for n in names]
         ax2.scatter(vals, yy + shift[lv], marker=mk, s=sz, color=col,
                     label=f"L{lv}", zorder=3, edgecolors="none")
-    ax2.axvline(0, color="black", lw=0.8, zorder=1)
+    ax2.axvline(0, color=PALETTE["zero"], lw=0.8, zorder=1)
     # 横向分隔线，避免相邻模型的点在视觉上串行
     for y in yy[:-1]:
-        ax2.axhline(y + 0.5, color="0.9", lw=0.5, zorder=0)
+        ax2.axhline(y + 0.5, color=PALETTE["noise"], lw=0.5, zorder=0)
     ax2.set_yticks(yy)
     ax2.set_yticklabels(names, fontsize=6.5)
     ax2.set_ylim(-0.6, len(names) - 0.4)
@@ -313,17 +346,17 @@ def figure2(n_boot=2000):
     etas = [r["eta"] for r in res]
     elo = [r["eta"] - r["eta_lo"] for r in res]
     ehi = [r["eta_hi"] - r["eta"] for r in res]
-    ax1.axhline(0, color="black", lw=0.8, zorder=1)
+    ax1.axhline(0, color=PALETTE["zero"], lw=0.8, zorder=1)
     # 预注册的判定阈值 —— 画出来才能说明「证伪」不是事后挑的
-    ax1.axhline(0.3, color="0.5", lw=0.8, ls="--", zorder=1)
+    ax1.axhline(0.3, color=PALETTE["ref"], lw=0.8, ls="--", zorder=1)
     ax1.annotate("pre-registered\nthreshold η=0.3", (ps[-1], 0.3),
                  textcoords="offset points", xytext=(-6, 6),
-                 fontsize=6, color="0.35", ha="right")
-    ax1.axhline(1.0, color="0.5", lw=0.8, ls=":", zorder=1)
+                 fontsize=6, color=PALETTE["ref"], ha="right")
+    ax1.axhline(1.0, color=PALETTE["ref"], lw=0.8, ls=":", zorder=1)
     ax1.annotate("η=1 (linear transfer)", (ps[0], 1.0),
                  textcoords="offset points", xytext=(4, 3),
-                 fontsize=6, color="0.35")
-    ax1.errorbar(ps, etas, yerr=[elo, ehi], fmt="o-", color="black",
+                 fontsize=6, color=PALETTE["ref"])
+    ax1.errorbar(ps, etas, yerr=[elo, ehi], fmt="o-", color=PALETTE["measured"],
                  capsize=3, lw=1.0, markersize=5, zorder=3)
     ax1.set_xlabel("injected fault rate p (%, measured)")
     ax1.set_ylabel("η  (measured Δ / predicted Δ)")
@@ -342,11 +375,13 @@ def figure2(n_boot=2000):
     dlo = [r["delta"] - r["d_lo"] for r in res]
     dhi = [r["d_hi"] - r["delta"] for r in res]
     preds = [r["pred"] for r in res]
-    ax2.axhspan(-band, band, color="0.88", zorder=0, lw=0)
-    ax2.axhline(0, color="black", lw=0.8, zorder=1)
-    ax2.plot(ps, preds, "s--", color="0.55", lw=1.0, markersize=4,
+    ax2.axhspan(-band, band, color=PALETTE["noise"], zorder=0, lw=0)
+    ax2.axhline(0, color=PALETTE["zero"], lw=0.8, zorder=1)
+    # 预测用橙色虚线+方形，实测用蓝色实线+圆形：
+    # 色相、线型、marker 三重冗余，灰度打印下也不会认错。
+    ax2.plot(ps, preds, "s--", color=PALETTE["predicted"], lw=1.0, markersize=4,
              label="predicted (call-count\namplification)", zorder=2)
-    ax2.errorbar(ps, ds, yerr=[dlo, dhi], fmt="o-", color="black",
+    ax2.errorbar(ps, ds, yerr=[dlo, dhi], fmt="o-", color=PALETTE["measured"],
                  capsize=3, lw=1.2, markersize=5, label="measured", zorder=3)
     ax2.set_xlabel("injected fault rate p (%, measured)")
     ax2.set_ylabel("Δ accuracy, AL − BL (pp)")
@@ -367,7 +402,7 @@ def figure2(n_boot=2000):
     # 分两行：单行写全会在右端顶到边框，"n=4)" 被截掉。
     ax2.text(0.015, 0.985,
              f"noise floor  ±{band:.1f}pp\n{nf_src}, n={nf_n}",
-             transform=ax2.transAxes, fontsize=5.8, color="0.3",
+             transform=ax2.transAxes, fontsize=5.8, color=PALETTE["L3"],
              va="top", ha="left", linespacing=1.35)
 
     out = os.path.join(FIGDIR, "fig2_eta_vs_p.pdf")
@@ -417,9 +452,9 @@ def figure3():
     # 轴范围：真实数据全在 0~5%，但污染对照点在 22.8% —— 必须同时容纳。
     # 用对称 0~26 会让 10 个真实点挤成一坨，所以插一个放大子图。
     lim = 26
-    ax.plot([0, lim], [0, lim], color="0.6", lw=0.9, ls="--", zorder=1)
+    ax.plot([0, lim], [0, lim], color=PALETTE["ref"], lw=0.9, ls="--", zorder=1)
     ax.annotate("equal blank rate", (lim * 0.70, lim * 0.70),
-                rotation=45, fontsize=6.5, color="0.45",
+                rotation=45, fontsize=6.5, color=PALETTE["ref"],
                 ha="center", va="bottom")
 
     # per-call 等价线：AL 每题 ~6.6 次调用、BL 1 次。若两臂每次调用的
@@ -427,23 +462,23 @@ def figure3():
     # 不对称**完全由调用次数解释**，不需要假设路径专属缺陷。
     k = 6.6
     xs = np.linspace(0, lim, 300) / 100
-    ax.plot(xs * 100, (1 - (1 - xs) ** k) * 100, color="0.3", lw=1.0,
+    ax.plot(xs * 100, (1 - (1 - xs) ** k) * 100, color=PALETTE["predicted"], lw=1.0,
             ls=":", zorder=2)
     ax.annotate(f"call-count expectation\n$1-(1-p)^{{{k}}}$",
-                (0.35, 13.2), fontsize=6.5, color="0.3", ha="left")
+                (0.35, 13.2), fontsize=6.5, color=PALETTE["predicted"], ha="left")
 
     for name, bl, al, keep in pts:
         ax.scatter(bl, al, s=24 if keep else 15,
-                   facecolors="black" if keep else "none",
-                   edgecolors="black", lw=0.8, zorder=4)
+                   facecolors=PALETTE["measured"] if keep else "none",
+                   edgecolors=PALETTE["measured"], lw=0.8, zorder=4)
 
     # 污染对照点 —— 全图最关键的一点，绝不能被图例盖住
-    ax.scatter([2.2], [22.8], marker="X", s=60, color="0.15", zorder=6)
+    ax.scatter([2.2], [22.8], marker="X", s=60, color=PALETTE["L3"], zorder=6)
     ax.annotate("claude-opus-5 BEFORE fix\n(reasoning_trace bug)\n"
                 "blank 2.2% → 22.8%",
                 (2.2, 22.8), textcoords="offset points", xytext=(11, -12),
                 fontsize=6.5, fontweight="bold",
-                arrowprops=dict(arrowstyle="-", lw=0.6, color="0.4"))
+                arrowprops=dict(arrowstyle="-", lw=0.6, color=PALETTE["ref"]))
 
     ax.set_xlim(-0.9, lim)
     ax.set_ylim(-0.9, lim)
@@ -454,14 +489,14 @@ def figure3():
     # ── 放大子图：10 个干净基座全部落在 0~6%，主图里看不出结构
     axins = ax.inset_axes([0.56, 0.12, 0.40, 0.38])
     sub = 6.2
-    axins.plot([0, sub], [0, sub], color="0.6", lw=0.8, ls="--", zorder=1)
+    axins.plot([0, sub], [0, sub], color=PALETTE["ref"], lw=0.8, ls="--", zorder=1)
     xs2 = np.linspace(0, sub, 200) / 100
-    axins.plot(xs2 * 100, (1 - (1 - xs2) ** k) * 100, color="0.3",
+    axins.plot(xs2 * 100, (1 - (1 - xs2) ** k) * 100, color=PALETTE["predicted"],
                lw=0.9, ls=":", zorder=2)
     for name, bl, al, keep in pts:
         axins.scatter(bl, al, s=18 if keep else 11,
-                      facecolors="black" if keep else "none",
-                      edgecolors="black", lw=0.7, zorder=4)
+                      facecolors=PALETTE["measured"] if keep else "none",
+                      edgecolors=PALETTE["measured"], lw=0.7, zorder=4)
         if bl > 1.4 or al > 1.4:
             axins.annotate(name, (bl, al), textcoords="offset points",
                            xytext=(3.5, -1.5), fontsize=5.2)
@@ -472,7 +507,7 @@ def figure3():
     axins.grid(alpha=0.2, lw=0.4)
     for s in axins.spines.values():
         s.set_linewidth(0.6)
-    ax.indicate_inset_zoom(axins, edgecolor="0.5", lw=0.7, alpha=0.8)
+    ax.indicate_inset_zoom(axins, edgecolor=PALETTE["ref"], lw=0.7, alpha=0.8)
 
     out = os.path.join(FIGDIR, "fig3_blank_asymmetry.pdf")
     fig.savefig(out)
