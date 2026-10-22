@@ -23,10 +23,12 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import glob
 import json
 import os
 import random
+import statistics
 from collections import defaultdict
 from math import comb
 
@@ -440,9 +442,96 @@ def print_fault_level():
 
 # ---------------------------------------------------------------- main
 
+def loo_question(level="3"):
+    """题目维度的 leave-one-out。
+
+    为什么必须有这一节：模型维度的 LOO（11 基座逐一剔除）只检验了
+    「效应是否依赖某个基座」，但 GAIA 的 L3 仅 11 道独立题，真正的
+    独立单位瓶颈在题目维度。只报模型维度 LOO 属于选择性报告。
+    """
+    per_q = collections.defaultdict(lambda: {"fix": 0, "brk": 0, "n": 0})
+    # 记录每道题在哪些基座上被弄坏 —— 用于区分「单模型波动」与「跨模型题目效应」
+    brk_models = collections.defaultdict(set)
+    for name, p, f in MAIN_MODELS:
+        try:
+            rows = find_rows(p, f)
+        except Exception:
+            continue
+        if not rows:
+            continue
+        by = collections.defaultdict(dict)
+        for r in rows:
+            if r.get("err") or str(r.get("level")) != str(level):
+                continue
+            by[(r.get("cid"), r.get("rep"))][r.get("arm")] = r
+        for (cid, _rep), v in by.items():
+            bl, al = v.get("baseline"), v.get("agentloop")
+            if not bl or not al or is_blank(bl) or is_blank(al):
+                continue
+            per_q[cid]["n"] += 1
+            if is_correct(al) and not is_correct(bl):
+                per_q[cid]["fix"] += 1
+            elif is_correct(bl) and not is_correct(al):
+                per_q[cid]["brk"] += 1
+                brk_models[cid].add(name)
+    return per_q, brk_models
+
+
+def print_loo_question(level="3"):
+    per_q, brk_models = loo_question(level)
+    print("=" * 100)
+    print(f"  E. L{level} 的题目维度 leave-one-out   （独立单位 = 题目，非观测行）")
+    print("=" * 100)
+    if not per_q:
+        print("  无数据")
+        return
+    F = sum(v["fix"] for v in per_q.values())
+    B = sum(v["brk"] for v in per_q.values())
+    N = sum(v["n"] for v in per_q.values())
+    print(f"  全量: fix={F} brk={B} net={F - B} n={N} "
+          f"Δ={(F - B) / N * 100:+.2f}pp p={mcnemar_exact(F, B):.4f}")
+    print(f"  独立题目数 = {len(per_q)}  （标称 n={N} 来自 题目×基座×轮，非独立观测）")
+    print()
+    # 过度分散检验：若弄坏事件集中在少数题上，方差会远大于均值
+    bq = [v["brk"] for v in per_q.values()]
+    mean = statistics.fmean(bq)
+    var = statistics.pvariance(bq)
+    phi = var / mean if mean else float("nan")
+    print(f"  过度分散检验: 弄坏次数 均值={mean:.2f} 方差={var:.2f} φ=var/mean={phi:.2f}")
+    if phi > 1.5:
+        print(f"    φ>1.5 -> 过度分散，弄坏事件集中在少数题目上")
+        print(f"    有效样本量 ≈ n/φ = {N / phi:.0f}（而非标称 {N}）")
+    print()
+    print(f"  {'剔除题':12s} {'brk':>4s} {'涉及基座':>8s} {'剩余net':>8s} {'Δpp':>9s} {'p':>8s}")
+    print("  " + "-" * 60)
+    rs = []
+    for cid, v in sorted(per_q.items(), key=lambda x: -x[1]["brk"]):
+        f2, b2, n2 = F - v["fix"], B - v["brk"], N - v["n"]
+        d2 = (f2 - b2) / n2 * 100 if n2 else 0.0
+        p2 = mcnemar_exact(f2, b2)
+        nm = len(brk_models.get(cid, ()))
+        rs.append((cid, v["brk"], nm, f2 - b2, d2, p2))
+        flag = "  <- 剔除后不显著" if p2 >= 0.05 else ""
+        print(f"  {str(cid)[:12]:12s} {v['brk']:4d} {nm:8d} {f2 - b2:+8d} "
+              f"{d2:+8.2f}pp {p2:8.4f}{flag}")
+    print()
+    nsig = sum(1 for r in rs if r[5] < 0.05)
+    print(f"  剔除任一题后仍 p<0.05: {nsig}/{len(rs)}")
+    worst = max(rs, key=lambda r: r[5])
+    print(f"  最脆弱: 剔除 {worst[0]} 后 net={worst[3]:+d} Δ={worst[4]:+.2f}pp p={worst[5]:.4f}")
+    print(f"           该题弄坏事件涉及 {worst[2]} 个不同基座")
+    if worst[2] >= 3:
+        print(f"    -> 跨 {worst[2]} 个基座可复现，是题目效应而非单模型波动；")
+        print(f"       脆弱性来自 L{level} 题目数不足（独立题 {len(per_q)} 道），非效应虚假")
+    elif worst[2] == 1:
+        print("    -> 仅 1 个基座，不能排除单模型波动")
+    print("=" * 100)
+    print()
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--only", choices=["eta", "level", "cost", "faultlevel"])
+    ap.add_argument("--only", choices=["eta", "level", "cost", "faultlevel", "looq"])
     ap.add_argument("--boot", type=int, default=5000)
     args = ap.parse_args()
 
@@ -454,6 +543,8 @@ def main():
         print_cost()
     if args.only in (None, "faultlevel"):
         print_fault_level()
+    if args.only in (None, "looq"):
+        print_loo_question("3")
 
 
 if __name__ == "__main__":
