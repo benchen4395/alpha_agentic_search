@@ -90,14 +90,35 @@ PYEOF
     if [ -n "$prev_ok" ] && [ "$now" -gt "$prev_t" ]; then
         dmin=$(awk "BEGIN{printf \"%.2f\", ($now-$prev_t)/60}")
         dok=$((ok - prev_ok))
-        rate=$(awk "BEGIN{printf \"%.2f\", $dok/$dmin}")
-        line="$line +${dok}行 ${rate}行/分"
-        if [ "$dok" -gt 0 ]; then
+        der=$((er - ${prev_er:-$er}))
+        line="$line +${dok}行"
+
+        # ════════════════════════════════════════════════════════════
+        # 速率只在「干净窗口」里算（2026-10-22 补）
+        # ════════════════════════════════════════════════════════════
+        # 本文件开头记的教训是"不能用全程平均，要用相邻采样"。
+        # 但 P1 跑批证明相邻采样**也会**被污染：那次窗口横跨了连接
+        # 错误期，实际间隔 132 分钟（设定 10 分钟），进程大半时间在
+        # 重试空转，于是 9行/132分 = 0.07 行/分，报出 ETA48.3h，
+        # 实际只剩 1.5h。
+        #
+        # 真正的判据不是"用哪种平均"，而是这个窗口干不干净：
+        # 窗口内有新故障、或间隔明显超时，速率就不代表正常吞吐。
+        dirty=0
+        [ "$der" -gt 0 ] && dirty=1
+        if awk "BEGIN{exit !($dmin > $INTERVAL/60*1.5)}"; then dirty=1; fi
+
+        if [ "$dirty" -eq 1 ]; then
+            line="$line ⚠️故障窗(间隔${dmin}分"
+            [ "$der" -gt 0 ] && line="$line 新增故障${der}"
+            line="$line) 速率不可信，跳过ETA"
+        elif [ "$dok" -gt 0 ]; then
+            rate=$(awk "BEGIN{printf \"%.2f\", $dok/$dmin}")
             eta=$(awk "BEGIN{printf \"%.1f\", ($TARGET-$ok)/($dok/$dmin)/60}")
-            line="$line ETA${eta}h"
+            line="$line ${rate}行/分 ETA${eta}h"
         else
-            # 10 分钟零产出：单题最慢约 2 分钟，连续多次为 0 才算卡住。
-            line="$line ⚠️本窗零产出"
+            # 干净窗口却零产出：单题最慢约 2 分钟，这才是真卡住了。
+            line="$line 0.00行/分 ⚠️本窗零产出（无故障，疑似卡死）"
         fi
     fi
 
