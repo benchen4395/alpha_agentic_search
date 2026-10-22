@@ -35,6 +35,35 @@ Zhang et al.（Tulane / Rutgers / Virginia Tech），2026-05-07
 
 **引用策略**：在 Introduction 引用其 HV/MV 数字作为方向性背景，在 Method/Hypothesis 节引用其附录 C 作为「我们检验的公开未完成预测」，在 Discussion 引用其 Binding Constraint Thesis 作为我们结果的理论框架。
 
+### ⚠️ 1.1 补充查证（2026-10-22）：该文不能用来缓解单 harness 质疑
+
+曾设想「若该文用不同 harness 得同向结论，即可引用代替自跑控制流变体」。
+**查证原文后结论相反** —— 该文的全部贡献就是证明换 harness 会导致结论反转，
+所以引用它**强化**而非缓解对我们的质疑：
+
+- `HV=18.48 pp²` vs `MV=2.37 pp²`，比值 **7.80×**
+- 9 个模型对/harness 对比较中 **6 个排序反转**
+- 单换 harness 移动 GLM-5.1 达 13.0pp；单换模型仅 2.5–5.0pp
+- 引用的 HAL 数据：同一模型跨 scaffold 差 **34pp**（Claude Sonnet 4.5 68%→34%），
+  o4-mini 近 **48pp**
+
+⚠️ **自指困境**：我们已在 Introduction 用其 HV/MV 作动机。审稿人只需把
+7.80× 和 34pp 摆出来，问「你凭什么认为 L3 的 −4.7pp 不是 harness artifact」。
+纯文字收窄主张挡不住带数字的反驳。
+
+**但同时查到两个对我们有利的事实**：
+
+1. **该文未按难度分层报告结果。** `difficulty` 只出现在抽样构造中
+   （stratified by difficulty，seed 42，保持 39/52/8/1 配比），
+   **Table 2 报的是聚合 pass@1**。他们有分层样本却报聚合数字 ——
+   这正是本文主张「聚合掩盖分层效应」所指的做法。
+2. **附录 C 扰动压测至今未执行**（原文确认 "has not been run"）。
+
+**→ 修正后的应对**：不反驳该文，而是**接入其框架**。按其定义，我们的
+agentloop 臂本身即一个 harness 配置（baseline 更接近其 H1），我们测的 Δ
+就是 HV 的一个分量。故控制流变体改为「在本文设置下实测分层 HV/MV
+并与 7.80× 对标」。详见 `PAPER_PLAN.md` §2 修正后方案。
+
 ---
 
 ## 2. 同期工作：2610.16067
@@ -184,8 +213,18 @@ Red Hat / Alma Mater Europaea，2026-08-05
 
 ## 10. 待补项（正式投稿前）
 
-- [ ] 确认 τ-bench 是否在 GAIA 相关工作中有引用（2610.16067 用的是 τ-bench，不是 GAIA）
+- [x] 确认 τ-bench 是否在 GAIA 相关工作中有引用（2610.16067 用的是 τ-bench，不是 GAIA）
+      → 已确认**三重不重叠**：数据集（τ-bench vs GAIA）、注入对象（reward function
+        软件缺陷 vs agent 执行路径）、度量（检测率二值 vs η 连续）。仅作同期互补引用，
+        **不能**充当跨 harness 证据。
 - [ ] 核查 2603.10044 full text 的 bootstrap/NNH 具体实现（已读至 60k 截断）
 - [ ] 核查 2610.16067 §6 threats to validity 全文，对标其适用范围声明措辞
-- [ ] 确认 2605.23950 附录 C 的具体 ε 取值与我们的 p 档的可比性，在 Discussion 明确说明异同
+- [x] 确认 2605.23950 附录 C 的具体 ε 取值与我们的 p 档的可比性，在 Discussion 明确说明异同
+      → 其 ε∈{0.01,0.05,0.10} 是**数值乘性噪声** N(1,ε²)，只扰动 tool output 里的
+        数字，文本与错误码保持不变；我们的 p∈{0.01,0.02,0.05} 是**工具调用失败率**
+        （empty / garbage / truncated）。量纲不同不可直接比，但档位区间重叠，
+        Discussion 中说明「我们换成了语义更强的故障类型」。
+      → 另两项确认：该协议**至今未执行**（原文 "has not been run"）；
+        其 Table 2 **未按难度分层**（difficulty 仅用于 seed=42 的抽样构造，
+        保持 39/52/8/1 配比），这一点反过来支持本文「聚合掩盖分层」的主张。
 - [ ] GAIA 官方是否有独立的 harness 规范或可重复性研究
