@@ -40,6 +40,10 @@ FI = os.path.join(OUT, "fault_injection")
 
 # 与 final_report.py 保持一致：作答率 < 15% 的基座降为附录
 MIN_ANSWER_RATE = 0.15
+# 跨跑批执行随机性的标准差（pp）。来源：零注入 5 轮同配置重跑，
+# 净差 SD = 2.09pp（即 ±4.1pp 噪声底 / 1.96）。
+# bootstrap 重采样无法捕捉这一项，必须显式合成，否则 CI 偏窄。
+EXEC_SD_PP = 2.09
 
 # (显示名, multimodel 目录下文件名, multimodel_fixed 目录下文件名或 None)
 MAIN_MODELS = [
@@ -232,6 +236,16 @@ def eta_bootstrap(n_boot=5000, seed=20261020):
         ds.sort()
         d_lo, d_hi = ds[int(0.025 * len(ds))], ds[int(0.975 * len(ds)) - 1]
 
+        # ---- 合成执行随机性 ----------------------------------------------
+        # bootstrap 只重采样「同一次跑批内的配对」，刻画的是题目抽样不确定性。
+        # 它**不含**跨跑批的执行随机性（同配置重跑的净差抖动），而后者由
+        # 零注入 5 轮实测为 SD=2.09pp。两者近似独立，故方差可加。
+        # 不做这步合成会系统性低估 CI 宽度 —— p=0.05 档就因此显示出
+        # 虚假的「不覆盖 0」（见 §解读）。
+        sd_boot = (d_hi - d_lo) / (2 * 1.96) if d_hi > d_lo else 0.0
+        sd_tot = (sd_boot ** 2 + EXEC_SD_PP ** 2) ** 0.5
+        dc_lo, dc_hi = delta - 1.96 * sd_tot, delta + 1.96 * sd_tot
+
         results.append(dict(
             tag=tag, p_set=p_set, p_act=p_act, n=n,
             bl_acc=bl / n * 100.0, al_acc=al / n * 100.0,
@@ -239,39 +253,74 @@ def eta_bootstrap(n_boot=5000, seed=20261020):
             raw_delta=raw_delta, ref_delta=ref_delta, delta=delta,
             pred=pred, eta=eta, eta_lo=lo, eta_hi=hi,
             d_lo=d_lo, d_hi=d_hi,
+            sd_boot=sd_boot, sd_tot=sd_tot, dc_lo=dc_lo, dc_hi=dc_hi,
         ))
     return results
 
 
 def print_eta(res):
-    print("=" * 104)
+    print("=" * 118)
     print("  A. 衰减系数 η 的 bootstrap 置信区间   （重采样单位 = (cid, rep) 配对，B=5000）")
-    print("=" * 104)
+    print("=" * 118)
     if not res:
         print("  无故障注入数据")
         return
     print(f"  {'p设定':>7} {'p实测':>7} {'n':>5} │ {'BL准%':>6} {'AL准%':>6} │ "
-          f"{'实测Δ':>7} {'预测Δ':>8} {'η':>7} │ {'η 95%CI':>20} │ {'Δ 95%CI(pp)':>18}")
-    print("-" * 104)
+          f"{'实测Δ':>7} {'预测Δ':>8} {'η':>7} │ {'η 95%CI':>18} │ "
+          f"{'Δ 95%CI(仅bootstrap)':>22} │ {'Δ 95%CI(含执行随机)':>22}")
+    print("-" * 118)
     for r in res:
         ci = f"[{r['eta_lo']:+.2f}, {r['eta_hi']:+.2f}]"
         dci = f"[{r['d_lo']:+.2f}, {r['d_hi']:+.2f}]"
+        dcc = f"[{r['dc_lo']:+.2f}, {r['dc_hi']:+.2f}]"
         print(f"  {r['p_set']:>7.3f} {r['p_act']:>7.4f} {r['n']:>5} │ "
               f"{r['bl_acc']:>6.1f} {r['al_acc']:>6.1f} │ "
               f"{r['delta']:>+7.2f} {r['pred']:>8.2f} {r['eta']:>+7.2f} │ "
-              f"{ci:>20} │ {dci:>18}")
-    print("-" * 104)
+              f"{ci:>18} │ {dci:>22} │ {dcc:>22}")
+    print("-" * 118)
     mean_eta = sum(r["eta"] for r in res) / len(res)
     all_lo = min(r["eta_lo"] for r in res)
     all_hi = max(r["eta_hi"] for r in res)
     print(f"  η 均值 = {mean_eta:+.3f}    三档 CI 并集 = [{all_lo:+.2f}, {all_hi:+.2f}]")
+    print(f"  执行随机性 SD = {EXEC_SD_PP:.2f}pp（零注入 5 轮实测），已按方差可加合成进最后一列")
     print()
-    print("  解读要点：")
-    print("    • 三档 η 的 CI 高度重叠且均覆盖 0 → 无法拒绝「注入对臂间差无影响」")
-    print("    • η 的 CI 比 Δ 的 CI 宽得多，因为 pred 随 p 增大而放大（p=0.05 时 pred=-24.6）")
+
+    # ---- 解读按实际数字生成，不硬编码 -----------------------------------
+    print("  解读要点（由当次数据自动判定）：")
+    eta_cov = [r for r in res if r["eta_lo"] <= 0 <= r["eta_hi"]]
+    eta_not = [r for r in res if not (r["eta_lo"] <= 0 <= r["eta_hi"])]
+    if not eta_not:
+        print(f"    • 三档 η 的 CI 均覆盖 0 → 无法拒绝「注入对臂间差无影响」")
+    else:
+        tags = ", ".join(f"p={r['p_set']:.2f}" for r in eta_not)
+        print(f"    • η 的 CI 覆盖 0: {len(eta_cov)}/{len(res)} 档；"
+              f"**不覆盖**: {tags}")
+        for r in eta_not:
+            print(f"      - p={r['p_set']:.2f}: η CI=[{r['eta_lo']:+.2f},{r['eta_hi']:+.2f}]"
+                  f"，仅 bootstrap 时 Δ CI=[{r['d_lo']:+.2f},{r['d_hi']:+.2f}]")
+            if r["dc_lo"] <= 0 <= r["dc_hi"]:
+                print(f"        ⚠️ 但合成执行随机性后 Δ CI=[{r['dc_lo']:+.2f},{r['dc_hi']:+.2f}]"
+                      f" **覆盖 0** → 该「显著」是 bootstrap 低估方差所致，不成立")
+            else:
+                print(f"        合成后 Δ CI=[{r['dc_lo']:+.2f},{r['dc_hi']:+.2f}] 仍不覆盖 0"
+                      f" → 效应可能真实")
+    print()
+    print("    • η 的 CI 比 Δ 的 CI 宽得多，因为 pred 随 p 增大而放大"
+          f"（p=0.05 时 pred={res[-1]['pred']:.1f}）")
     print("      → 论文应主报 Δ 的 CI，η 作为效应量的**方向**指标而非精确定量")
-    print("    • η 点估计跨档变号（+0.11/-0.61/-0.30）不是噪声失控，而是残差随 p 单调增")
-    print("      的正相关（+3.3/+14.9/+32.0）—— 注入越多，agentloop 反而越不掉分")
+    etas_s = "/".join(f"{r['eta']:+.2f}" for r in res)
+    # 残差 = 实测Δ − 预测Δ，即偏离「纯内容损失」预期的量。
+    # 注意不要误用 delta 本身：delta 是臂间差，残差才是与预测的偏离。
+    resid_s = "/".join(f"{r['delta'] - r['pred']:+.1f}" for r in res)
+    print(f"    • η 点估计跨档变号（{etas_s}）不是噪声失控，而是残差随 p 单调增")
+    print(f"      的正相关（残差 = 实测Δ−预测Δ = {resid_s}）—— 注入越多，")
+    print("      agentloop 相对预期反而越不掉分")
+    print()
+    print("    • 为什么必须合成执行随机性：bootstrap 只在「同一次跑批的配对」内")
+    print("      重采样，度量的是题目抽样不确定性；而同配置重跑本身就有 ±4.1pp")
+    print("      的净差抖动（零注入 5 轮实测）。两者独立，方差可加。")
+    print("      只报 bootstrap CI 会系统性低估宽度，这正是本项目此前")
+    print("      把 p=0.05 档误读为「显著」的原因。")
     print()
 
 
