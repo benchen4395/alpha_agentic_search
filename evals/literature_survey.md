@@ -349,7 +349,37 @@ HV 必须超过同配置零注入 5 轮实测噪声底的 2 倍才算真实 harn
       → ⚠️ **连带订正 d80ad16**：它用 temp=0 + 固定 seed 从设计上消除了
         执行随机性，**无需扣除**。此前把它列为「三篇都没扣」的反例是错的，
         已改为正面范例。主张收窄为「当设计无法消除时必须实测扣除」。
-- [ ] 核查 2610.16067 §6 threats to validity 全文，对标其适用范围声明措辞
+- [x] 核查 2610.16067 §6 threats to validity 全文，对标其适用范围声明措辞
+      → **已核（2026-10-23）**。她的自我设限强度远高于我们，三条直接可借：
+
+      (a) ⚠️ **最重要：她的主推断用题目聚类 t，我们此前只有 McNemar。**
+          §3.5 原文："the unit of randomisation we care about is the task,
+          so the primary inference is a task-clustered interval: we
+          aggregate the paired difference within each task, take the mean
+          across tasks, and use the t(G−1) reference distribution"
+          → 已补做（`--only looq`，E 节末）。结果冲击 L3 主线：
+            McNemar  n=338  Δ=−4.73pp  p=0.0070
+            聚类 t   G=17   Δ=−4.83pp  p=0.1071  CI=[−10.83,+1.17] 覆盖0
+            点估计几乎一致，分歧全在 SE。详见 PAPER_PLAN §1.0 修正三。
+          → 同期工作已采此口径，我们若只报 McNemar 会被判选择性报告。
+
+      (b) **低功效达显著 ≠ 设计能分辨**，可直接引用其措辞：
+          "An interval that excludes zero is evidence that the contrast
+           in these data is not zero. It is not evidence that the design
+           can resolve a difference of this size ... a low-power design
+           that reaches significance tends to overstate the effect."
+          她对自己 1.11pp 的对比实测 17% power，主动降格为 observation
+          而非 finding —— 这正是我们 L3 该采取的姿态。
+
+      (c) **跨域变号 → 收窄到被测配置，并"retire"原主张**：
+          其 retail +6.67pp vs airline −5.33pp，差值 CI 排除 0。
+          处理方式是明确写 "the effect does not generalise, so we report
+          it as a boundary"、"that is the claim we retire"。
+          → 我们的 η 跨 p 档变号应照此措辞，而非含糊带过。
+
+      另记其两条可借的诚实做法：区分 primary/conservative 两个分母并
+      "do not mix them"；漏检项点名而非汇总掩盖（"named rather than
+      summarised away"）—— 对应我们 Table 6 的口径分列原则。
 - [x] 确认 2605.23950 附录 C 的具体 ε 取值与我们的 p 档的可比性，在 Discussion 明确说明异同
       → 其 ε∈{0.01,0.05,0.10} 是**数值乘性噪声** N(1,ε²)，只扰动 tool output 里的
         数字，文本与错误码保持不变；我们的 p∈{0.01,0.02,0.05} 是**工具调用失败率**

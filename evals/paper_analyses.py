@@ -26,6 +26,7 @@ import argparse
 import collections
 import glob
 import json
+import math
 import os
 import random
 import statistics
@@ -559,6 +560,9 @@ def print_loo_question(level="3"):
     if phi > 1.5:
         print(f"    φ>1.5 -> 过度分散，弄坏事件集中在少数题目上")
         print(f"    有效样本量 ≈ n/φ = {N / phi:.0f}（而非标称 {N}）")
+        print(f"    ⚠️ 此处 n/φ 仅作**描述性**参考，不可据此重算 p：")
+        print(f"       折减后的计数非整数、无对应生成模型，算出的 p 无法辩护。")
+        print(f"       可辩护的做法见下方「题目聚类 t 检验」。")
     print()
     print(f"  {'剔除题':12s} {'brk':>4s} {'涉及基座':>8s} {'剩余net':>8s} {'Δpp':>9s} {'p':>8s}")
     print("  " + "-" * 60)
@@ -583,6 +587,83 @@ def print_loo_question(level="3"):
         print(f"       脆弱性来自 L{level} 题目数不足（独立题 {len(per_q)} 道），非效应虚假")
     elif worst[2] == 1:
         print("    -> 仅 1 个基座，不能排除单模型波动")
+
+    # ---- 题目聚类 t 检验（Chen 2610.16067 §3.5 的方法）------------------
+    print()
+    print_clustered_t(per_q, level)
+
+
+def clustered_t(per_q):
+    """题目聚类的配对差值 t 检验。
+
+    为什么需要这个（而不是直接用 McNemar 的 p）：
+    McNemar 把每个「题目×基座×轮」当独立观测，标称 n=338。但同一道题
+    在不同基座/轮上的结果高度相关（实测 φ=3.17），独立单位其实是**题目**。
+    把相关观测当独立，标准误会被低估，p 偏小。
+
+    为什么不用「n/φ 折减」那种写法：
+    φ 折减是粗糙启发式 —— 它假设折减后的计数仍服从二项分布，
+    但折减后的「有效计数」不是整数、也没有对应的生成模型，
+    算出来的 p 无法辩护（实测会给出 0.34，与 0.0070 差两个数量级，
+    这种量级的差异不能用一个没有模型支撑的近似来主张）。
+
+    Chen 2610.16067 §3.5 的做法是标准且可辩护的：
+        "we aggregate the paired difference within each task, take the
+         mean across tasks, and use the t(G-1) reference distribution"
+    即先在题内聚合成每题一个差值，再跨题做 t 检验，df = 题数-1。
+    这样独立单位就是题目，相关性被吸收进题内聚合。
+    """
+    # 每题一个净差率：(fix - brk) / n，题内先聚合
+    per_q_delta = [
+        (v["fix"] - v["brk"]) / v["n"] * 100.0
+        for v in per_q.values() if v["n"] > 0
+    ]
+    G = len(per_q_delta)
+    if G < 2:
+        return None
+    mean = statistics.fmean(per_q_delta)
+    sd = statistics.stdev(per_q_delta)
+    se = sd / (G ** 0.5)
+    t_stat = mean / se if se else float("nan")
+    # t(G-1) 双侧 p。用 scipy 若可得，否则用正态近似并标注。
+    try:
+        from scipy import stats as _st
+        p = 2 * _st.t.sf(abs(t_stat), G - 1)
+        crit = _st.t.ppf(0.975, G - 1)
+        exact = True
+    except Exception:
+        p = math.erfc(abs(t_stat) / math.sqrt(2))
+        crit = 1.96
+        exact = False
+    return dict(G=G, mean=mean, sd=sd, se=se, t=t_stat, p=p,
+                lo=mean - crit * se, hi=mean + crit * se, exact=exact)
+
+
+def print_clustered_t(per_q, level="3"):
+    r = clustered_t(per_q)
+    print(f"  ── 题目聚类 t 检验（独立单位 = 题目，df = G-1）──")
+    if not r:
+        print("    题目数不足")
+        return
+    tag = "t(G-1)" if r["exact"] else "正态近似(scipy 不可用)"
+    print(f"    G={r['G']} 道题  题内聚合后 每题净差率 "
+          f"mean={r['mean']:+.2f}pp sd={r['sd']:.2f} se={r['se']:.2f}")
+    print(f"    {tag}: t={r['t']:+.3f}  p={r['p']:.4f}  "
+          f"95%CI=[{r['lo']:+.2f},{r['hi']:+.2f}]pp")
+    covers0 = r["lo"] <= 0 <= r["hi"]
+    print(f"    -> CI {'覆盖' if covers0 else '排除'} 0："
+          f"{'未解析出差异' if covers0 else '差异可解析'}")
+    print()
+    print("    【与 McNemar 的关系】McNemar 把 题目×基座×轮 当独立观测")
+    print("    （标称 n 大、p 小）；本检验把独立单位收到题目（G 小、p 大）。")
+    print("    两者不矛盾，是对不同问题的回答：")
+    print("      McNemar  —— 「在这批观测里差异是否为 0」")
+    print("      聚类 t   —— 「这个设计能否在题目层面解析出该差异」")
+    print("    Chen 2610.16067 §4.2 的措辞可直接借用：")
+    print("      \"An interval that excludes zero is evidence that the")
+    print("       contrast in these data is not zero. It is not evidence")
+    print("       that the design can resolve a difference of this size.\"")
+    print("    -> 论文应同时报两者，并以聚类 t 为主口径。")
     print("=" * 100)
     print()
 

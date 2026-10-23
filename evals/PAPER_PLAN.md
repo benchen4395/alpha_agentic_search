@@ -52,7 +52,51 @@ agentloop 在该题 19 次尝试仅 2 次正确（均来自 claude-opus-5），b
 → 效应**真实且跨基座可复现**。脆弱性的来源是
   **L3 题目数不足（17 道 = GAIA 全量上限）**，不是效应虚假。
 
+#### ⚠️ 修正三（2026-10-23）：补做题目聚类 t 检验，主口径 p=0.1071
+
+对标 Chen 2610.16067 §6 措辞时发现，她的主推断用的是**题目聚类 t**：
+
+> "the unit of randomisation we care about is the task, so the primary
+> inference is a task-clustered interval: we aggregate the paired
+> difference **within each task**, take the mean across tasks, and use
+> the **t(G−1)** reference distribution, with G the number of tasks."
+
+我们此前只有 McNemar（把 题目×基座×轮 当独立观测）。补做后：
+
+| 口径 | 独立单位 | n/G | 点估计 | p | 95% CI |
+|---|---|---|---|---|---|
+| McNemar | 题×基座×轮 | n=338 | −4.73pp | **0.0070** | — |
+| **题目聚类 t** | **题目** | **G=17** | **−4.83pp** | **0.1071** | **[−10.83,+1.17]** ❌覆盖0 |
+
+**两者点估计几乎一致（−4.73 vs −4.83pp），分歧全在标准误。**
+聚类 t 的 sd=11.66pp —— 题间异质性极大，与 φ=3.17 是同一现象的两种度量。
+SE = 11.66/√17 = 2.83pp。
+
+→ **这不是方法选择问题，是 L3 只有 17 道题这个客观事实。**
+
+**对论文的影响（必须执行）**：
+1. **主口径改为题目聚类 t**，McNemar 降为次要口径并列报告。
+   理由：独立单位确实是题目；且同期工作（Chen）已采此口径，
+   我们若只报 McNemar 会被直接质疑选择性报告。
+2. L3 的表述从「显著负效应」改为 **「点估计 −4.8pp，
+   但本设计在题目层面无法解析（CI 覆盖 0，G=17）」**。
+3. 可直接借用 Chen 的措辞（她对自己 1.11pp／17% power 的对比就这么写）：
+   > "An interval that excludes zero is evidence that the contrast in
+   > these data is not zero. It is **not** evidence that the design can
+   > resolve a difference of this size."
+
+**⚠️ 一个被否掉的错误做法（记录以防复用）**：
+曾想用 `n/φ = 107` 折减后重算二项检验，得 p=0.34。**不可用** ——
+折减后的计数非整数、无对应生成模型，p 无法辩护；且 0.34 与 0.0070
+差两个数量级，这种量级差异不能靠无模型支撑的近似来主张。
+`n/φ` 只能作描述性指标。代码中已加该警示。
+
 #### ⚠️ 修正二：撤回「主线不能建立在 L3 上」
+
+> **注意：修正二本身也需按修正三重读。** 修正二说的是「原主线可保留」，
+> 这在 McNemar 口径下成立；换到聚类 t 主口径后，L3 应表述为
+> 「方向一致但本设计无法解析」，而非「显著」。两者不矛盾
+> —— 跨 6 基座复现证据支持效应**真实**，聚类 t 说明**本设计分辨力不足**。
 
 该判断在仅看到单题剔除结果、尚未查跨基座复现时就下了，**过早**。
 数据补齐后，原主线可保留，但报告 L3 时**必须并列**：
