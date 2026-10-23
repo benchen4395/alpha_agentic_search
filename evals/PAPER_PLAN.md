@@ -92,6 +92,30 @@ H1 有效 231（1 故障），H3 有效 232（0 故障）；跳数分布已验�
 2. HV 未超噪声底，严格说是「**读不出**效应」而非「证明无效应」——
    L3 噪声底 35.99 pp² 过高、n=16 本就无力。
 
+⚠️ **第三条限制（2026-10-23 文献补查后新增）**：
+**只测了 1 个强基座**。Harness-Bench（2605.27922，见 literature_survey §5.5）
+实测规律：「stronger model backends … exhibiting **lower** cross-harness
+variance」。我们的变体只跑 `gpt-5.6-terra`（强基座），测得 HV≈0
+——按该规律这**正是预期结果**，而非我们的 harness 格外稳健。
+
+双刃：
+→ ✅ 可写「与 Harness-Bench 的 model-strength × harness-sensitivity 规律一致」
+→ ⚠️ 必须同时写「本结论不能外推到弱基座」
+
+#### ✅ 同时发现一条可写进 Contribution 的方法论差异
+
+两篇 harness 效应文献的方差口径都**未扣除执行随机性**：
+- Zhang 2605.23950 的 HV/MV=7.80×：无噪声底扣除
+- Harness-Bench 2605.27922：原文明示其方差
+  "**not repeated-run stochastic variance**"
+
+而本文的 HV 必须超过同配置零注入 5 轮实测噪声底的 2 倍才算数。
+
+这与本项目 §1.4 修掉的 bootstrap 问题**完全同构** ——
+都是「用只覆盖部分方差来源的尺子去量效应」。
+三次独立出现（我们的 bootstrap、Zhang 的 HV、Harness-Bench 的 HV）
+说明这不是个案，而是该领域的系统性缺口。**这是方法论章节的核心素材。**
+
 ### 1.1 L3 层存在显著负效应 —— 聚合结果掩盖了它
 
 按 GAIA level 分层后（口径A，精确二项检验）：

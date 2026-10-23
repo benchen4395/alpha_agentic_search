@@ -133,6 +133,80 @@ Red Hat / Alma Mater Europaea，2026-08-05
 
 ---
 
+## 5.5 ⚠️ 新查（2026-10-23）：Harness-Bench 2605.27922 —— 最直接的竞品兼佐证
+
+**Harness-Bench: Measuring Harness Effects across Models in Realistic Agent Workflows**
+北大 + 奇元科技，2026-05-27。代码 `github.com/Qihoo360/harness-bench`
+
+规模：6 个可配置 harness × 8 个模型后端 × 106 任务 = 5,088 条轨迹
+（另加 Codex 106 条，共 5,194）。
+
+### 为什么必须处理它
+
+这是**到目前为止与本文最接近的工作**，标题里就是"measuring harness
+effects"。不引用会被直接质疑；引用方式不当会被说成"你只是小规模重做"。
+
+### 事实：它和我们测的不是一回事
+
+| | Harness-Bench | 本文 |
+|---|---|---|
+| harness 单位 | **完整系统**（OpenClaw / NanoBot / Hermes…） | **单旋钮**（`max_hops` 1/2/4） |
+| 变的是什么 | 6 个不同团队写的 agent 栈 | 同一份代码的一个参数 |
+| 能回答 | 配置之间差多少 | 某个机制是否因果性地影响结果 |
+| 任务 | 106 个自建沙箱任务 | GAIA（公开、可比） |
+| 难度分层 | ❌ 无（按 workflow 类别分） | ✅ L1/L2/L3 |
+
+它自己在 §3.1 和 §4.2 反复声明：结果应读作
+"configuration-level diagnostics of model–harness pairings,
+**not as causal decompositions of individual harness mechanisms**"。
+
+→ **它明确放弃了因果分解，而那正是本文做的事。** 定位互补，不是竞争。
+
+### ⚠️ 关键发现：它的方差口径没有扣除执行随机性
+
+原文 §4.3 定义 harness dependence 时写道：
+
+> "This variance reflects cross-harness variation over the fixed task suite,
+> **not repeated-run stochastic variance**."
+
+即它的 HV **混入了跨跑批执行随机性，没有任何噪声底扣除**。
+
+这与本项目 2026-10-23 修掉的 bootstrap CI 问题**完全同构**：
+bootstrap 只看见题目抽样方差、看不见跨跑批方差（见 PAPER_PLAN §1.4）。
+Zhang 2605.23950 的 7.80× 同样没有做噪声底扣除。
+
+**本文的做法是唯一带噪声底的**：
+HV 必须超过同配置零注入 5 轮实测噪声底的 2 倍才算真实 harness 效应。
+实测 L1 2.80 vs 1.58 / L2 0.62 vs 7.78 / L3 0.00 vs 35.99 pp²，三层均未超。
+
+→ 这是一条**可直接写进 Contribution 的方法论差异**：
+  现有 harness 效应文献（2605.23950、2605.27922）报告的 HV
+  都**未区分 harness 效应与执行随机性**。本文给出噪声底扣除协议。
+
+### 它的一个结论**正面佐证**我们，但同时限定外推
+
+原文 §4.3：
+
+> "stronger model backends tend to achieve higher mean scores while
+> exhibiting **lower cross-harness variance**"
+
+我们的 harness 变体只跑了 `gpt-5.6-terra`（强基座），测得 HV≈0。
+按它的规律，这**正是预期结果** —— 强基座对 harness 不敏感。
+
+但这把刀是双刃的：
+→ ✅ 可写："我们在强基座上观测到的 HV≈0 与 Harness-Bench 的
+   model-strength × harness-sensitivity 规律一致。"
+→ ⚠️ 必须同时写："因此本文的 harness 不敏感结论**不能外推到弱基座**。"
+   这条限制此前只写了"只测 1 个旋钮"，现在还要加"只测 1 个强基座"。
+
+### 引用位置
+
+1. **Related Work**：与 2605.23950 并列，说明 harness 效应已是独立研究方向
+2. **Method**：对比方差口径 —— 两篇都未扣噪声底，本文扣了
+3. **Limitations**：引其 model-strength 规律，主动声明单强基座的外推边界
+
+---
+
 ## 6. 基础设施参考
 
 **2605.15184 — Is Grep All You Need? How Agent Harnesses Reshape Agentic Search**（PwC，2026-05）  
@@ -228,3 +302,21 @@ Red Hat / Alma Mater Europaea，2026-08-05
         其 Table 2 **未按难度分层**（difficulty 仅用于 seed=42 的抽样构造，
         保持 39/52/8/1 配比），这一点反过来支持本文「聚合掩盖分层」的主张。
 - [ ] GAIA 官方是否有独立的 harness 规范或可重复性研究
+- [x] **补查 2026-06 后的 harness 效应文献（2026-10-23）**
+      → 查到 **2605.27922 Harness-Bench**（北大+奇元，5194 条轨迹），
+        是迄今与本文最接近的工作，此前漏收。详见 §5.5。
+      → 三条结论：
+        (a) **定位互补不冲突**：它变的是 6 个完整 agent 栈（配置级诊断），
+            本文变的是同一份代码的单个旋钮（机制级因果）。
+            它自己声明 "not as causal decompositions of individual
+            harness mechanisms"，正是放弃了本文做的事。
+        (b) ⚠️ **它的 HV 未扣执行随机性**（原文明示 "not repeated-run
+            stochastic variance"），与 2605.23950 的 7.80× 同样没扣。
+            → 本文是三者中唯一带噪声底扣除的，可写进 Contribution。
+        (c) 其 "强基座 → 更低 cross-harness variance" 规律**正面佐证**
+            我们在 terra 上测得 HV≈0，但同时限定外推：
+            本文的 harness 不敏感结论不能推广到弱基座。
+      → 尚未查：ClawMark(2604.23781)、ClawBench(2604.08523)、
+        Claw-Eval(2604.06132)、Terminal-Bench(2601.11868)、
+        HAL(2510.11977)。均为 benchmark 资产类，与本文方法论主张
+        交集小，优先级低于上面三项未勾选条目。
