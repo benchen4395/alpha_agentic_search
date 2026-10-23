@@ -277,6 +277,84 @@ HV 必须超过同配置零注入 5 轮实测噪声底的 2 倍才算真实 harn
 
 ---
 
+## 6.5 ✅ 已核（2026-10-23）：GAIA 没有独立 harness 规范 —— 这个"没有"可被引用
+
+**What Twelve LLM Agent Benchmark Papers Disclose About Themselves:
+A Pilot Audit and an Open Scoring Schema**
+Moghadasi & Ghaderi（BrightMind AI + Texas Tech），2605.21404
+仓库 `github.com/mahdinaser/reprobe-audit`
+
+原待补项问「GAIA 官方是否有独立的 harness 规范或可重复性研究」。
+**答案是没有**，而这篇把"没有"量化成了可引用的数字。
+
+### 它的做法
+
+5 字段审计 schema，每字段打 {0, 0.5, 1}（absent / partial / disclosed）：
+benchmark identity、**harness specification**、inference settings、
+cost reporting、failure breakdown。审 12 篇（8 agent + 4 经典静态），
+GAIA 是 8 篇 agent 之一。
+
+### 三个可直接引用的数字
+
+| 发现 | 数值 |
+|---|---|
+| agent 基准平均披露分 | **0.38 / 1.0** |
+| 经典静态基准平均 | 0.66 |
+| 8 篇 agent 中完整披露 harness 的 | **0 篇** |
+| 8 篇 agent 中披露推理成本的 | **0 篇**（该字段均值恰为 0.00）|
+
+原文：
+> "none of the eight fully disclose a content-addressed container image
+> of the evaluation environment"
+> "The harness field is universally partial. Seven of the eight agent
+> benchmarks score 0.5; one scores 0.0. **Zero score 1.0.**"
+
+→ 即 **GAIA 的 harness 规范是 partial（0.5），官方没有可复现的环境规范**。
+  我们此前把"单 harness"当作需要辩护的弱点 —— 实际上
+  **整个领域没有一篇做到**，这改变了该弱点的性质。
+
+### 它命名的 5 种失效模式，我们中了几种
+
+| 失效模式 | 本文是否中招 |
+|---|---|
+| **harness drift**（两篇用不同 scaffold 却都不 pin） | ❌ 未中：同一份代码，`max_hops` 是唯一变量 |
+| **silent subsetting**（子集化但不说） | ❌ 未中：232/464 行数、配对数均显式记录 |
+| **decoding underspecification** | ⚠️ **部分中招**，见下 |
+| **cost invisibility** | ❌ 未中：有成本表，LLM 调用数 6.6× 实测 |
+| **grader opacity** | ❌ 未中：双口径判分规则显式写明 |
+
+### ⚠️ 自审结论：我们在 inference settings 上有真实缺口
+
+按其 codebook，inference 要达"disclosed"需同时给出
+**采样方法 + 每题 pass 数 + 引擎 + run date**。逐条对照：
+
+- ✅ pass 数：2 reps，显式
+- ✅ run date：DATA_PROVENANCE 有逐模型跑批时间表
+- ⚠️ 温度：代码里有（router=0.0 / rewriter=0.2），但**未写进 provenance 文档**
+- ⚠️ 引擎：多 provider 混用，**未逐模型记录**
+
+其 codebook 明确："'Greedy decoding' alone is not enough" ——
+按此标准我们当前是 **partial（0.5）**。
+
+**→ 待办（投稿前，低成本高收益）**：在 `DATA_PROVENANCE.md` 补一张
+inference settings 表，逐模型列 温度 / provider / 引擎 / 调用日期。
+这是纯文档工作，不需重跑，但能把该字段从 0.5 提到 1.0。
+
+### 引用策略
+
+1. **Limitations**：引 0.38 / "zero score 1.0"，说明单 harness 不是本文
+   独有的弱点，而是该领域的普遍状态 —— 把辩护从"我们不够好"
+   转为"现有实践的共同上限"。
+2. **Method**：引其 5 字段 schema 作为本文披露规格的组织框架，
+   并主动报告本文的自审分（含上面那条 partial）。
+   主动报告缺口比被审稿人指出来强。
+3. ⚠️ **不可引为"方法论先例"**：它自己声明是单审计员一遍打分的
+   pilot（"a multi-rater audit is the natural next step"），
+   且明确 "disclosure is a necessary but not sufficient condition"。
+   只能引其**描述性统计**，不能引其分值作为质量背书。
+
+---
+
 ## 7. 论文定位图
 
 ```
@@ -388,7 +466,12 @@ HV 必须超过同配置零注入 5 轮实测噪声底的 2 倍才算真实 harn
       → 另两项确认：该协议**至今未执行**（原文 "has not been run"）；
         其 Table 2 **未按难度分层**（difficulty 仅用于 seed=42 的抽样构造，
         保持 39/52/8/1 配比），这一点反过来支持本文「聚合掩盖分层」的主张。
-- [ ] GAIA 官方是否有独立的 harness 规范或可重复性研究
+- [x] GAIA 官方是否有独立的 harness 规范或可重复性研究
+      → **已核（2026-10-23）：没有。** 且这个"没有"本身是可引用的实证结论。
+      → 证据：**2605.21404**（Moghadasi & Ghaderi，BrightMind AI + Texas Tech）
+        《What Twelve LLM Agent Benchmark Papers Disclose About Themselves》
+        用 5 字段 schema 审计 12 篇基准论文（8 agent + 4 经典静态），
+        GAIA 是被审计的 8 篇之一。详见 §6.5。
 - [x] **补查 2026-06 后的 harness 效应文献（2026-10-23）**
       → 查到 **2605.27922 Harness-Bench**（北大+奇元，5194 条轨迹），
         是迄今与本文最接近的工作，此前漏收。详见 §5.5。
