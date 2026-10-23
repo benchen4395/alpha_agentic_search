@@ -343,9 +343,13 @@ def figure2(n_boot=2000):
     ps = [r["p_act"] * 100 for r in res]
 
     # ── 左：η
+    # 误差棒用**合成 CI**（eta_c_lo/hi），与右图 (b) 保持同一方差口径。
+    # 若这里用裸 bootstrap CI（eta_lo/hi），p=0.05 档的误差棒会整条落在
+    # 0 以下（看起来显著），而右图同一档的 Δ 误差棒却穿过 0 ——
+    # 同一份数据、两幅子图给出相反结论。读者只会相信看起来更"干净"的那幅。
     etas = [r["eta"] for r in res]
-    elo = [r["eta"] - r["eta_lo"] for r in res]
-    ehi = [r["eta_hi"] - r["eta"] for r in res]
+    elo = [r["eta"] - r["eta_c_lo"] for r in res]
+    ehi = [r["eta_c_hi"] - r["eta"] for r in res]
     ax1.axhline(0, color=PALETTE["zero"], lw=0.8, zorder=1)
     # 预注册的判定阈值 —— 画出来才能说明「证伪」不是事后挑的
     ax1.axhline(0.3, color=PALETTE["ref"], lw=0.8, ls="--", zorder=1)
@@ -364,16 +368,32 @@ def figure2(n_boot=2000):
     ax1.set_title(f"(a) η, mean={mean_eta:+.2f}")
 
     # ── 右：Δ
-    # 【为什么必须在图上画出噪声带】p=0.05 档 Δ=+7.3pp、CI 不含 0，
-    # 曾据此写"高故障率下 agentloop 显著更好（超补偿）"。但同题集、
-    # 同模型、同种子、注入量都近零的四档之间，净差实测就有 ±10.9 的
-    # 波动 —— 那个 +7.3 整个落在带子里。不把带子画出来，读者只会
-    # 看到"CI 不含 0"，然后得出错误结论。
+    # 【为什么必须在图上画出噪声带】p=0.05 档 Δ=+7.3pp、bootstrap CI 不含 0，
+    # 曾据此写"高故障率下 agentloop 显著更好（超补偿）"。
+    #
+    # ⚠️ 注意这个论证本身迭代过两次，不要照抄旧版本：
+    #   旧版（±10.9 / ±9.6pp 临时底，stage-matched 四档）：
+    #       理由是"+7.3 整个落在带子里"。
+    #   现版（±4.1pp，零注入 5 轮实测）：
+    #       4.1 < 7.3，点估计**已超出**噪声带，上述理由不再成立。
+    #       但结论未变，真正的理由换成了方差合成：
+    #       bootstrap 只重采样同一跑批内的配对（题目抽样不确定性），
+    #       看不见跨跑批执行随机性（SD=2.09pp）。两者独立、方差可加：
+    #           sd_tot = sqrt(3.52² + 2.09²) = 4.09
+    #           Δ CI   = 7.33 ± 1.96×4.09 = [−0.69, +15.35]  → 覆盖 0
+    #       详见 paper_analyses.py 的 EXEC_SD_PP 与 PAPER_PLAN.md §1.4。
+    #
+    # 所以这条灰带现在的作用是**提示尺度**（让读者看到执行随机性的量级），
+    # 而不是"点估计落在带内所以不显著"的直接判据。图注必须这么写，
+    # 否则读者会按旧逻辑读图，而旧逻辑在当前噪声底下是错的。
     sd_pp, nf_src, nf_n = noise_floor_pp()
     band = 1.96 * sd_pp
     ds = [r["delta"] for r in res]
-    dlo = [r["delta"] - r["d_lo"] for r in res]
-    dhi = [r["d_hi"] - r["delta"] for r in res]
+    # 误差棒用**合成 CI**（dc_lo/dc_hi），不是裸 bootstrap CI（d_lo/d_hi）。
+    # 裸 bootstrap 看不见跨跑批执行随机性，画出来会偏窄，
+    # 让 p=0.05 档看起来显著 —— 那正是此前的误读来源。
+    dlo = [r["delta"] - r["dc_lo"] for r in res]
+    dhi = [r["dc_hi"] - r["delta"] for r in res]
     preds = [r["pred"] for r in res]
     ax2.axhspan(-band, band, color=PALETTE["noise"], zorder=0, lw=0)
     ax2.axhline(0, color=PALETTE["zero"], lw=0.8, zorder=1)
@@ -412,16 +432,20 @@ def figure2(n_boot=2000):
     print(f"  ✓ {out}")
     print(f"    噪声底 ±{band:.1f}pp（{nf_src}, n={nf_n}, SD={sd_pp:.2f}）")
     for r in res:
-        star = " *" if (r["eta_lo"] > 0 or r["eta_hi"] < 0) else ""
-        # CI 不含 0 但仍在噪声底内 —— 这正是需要被标出来的情形，
-        # 否则"统计显著"会被直接读成"真实效应"。
-        if abs(r["delta"]) <= band:
-            nf = "  ⚠️噪声内"
-        else:
-            nf = "  ✓超噪声底"
+        # 星号也必须用合成 CI，与误差棒口径一致。
+        star = " *" if (r["eta_c_lo"] > 0 or r["eta_c_hi"] < 0) else ""
+        # 判定以**合成 CI**（含执行随机性）为准，不以点估计是否超噪声带为准。
+        # 这两者会给出相反答案：p=0.05 档点估计 7.33 > 带宽 4.1（"超出"），
+        # 但合成 CI=[-0.69,+15.35] 覆盖 0（不显著）。
+        # 此前用 ✓/⚠️ 标点估计，勾号被读成"显著"，正是误读来源。
+        pt = "点估计超带" if abs(r["delta"]) > band else "点估计带内"
+        sig = "CI排除0" if not (r["dc_lo"] <= 0 <= r["dc_hi"]) else "CI覆盖0→不显著"
         print(f"    p={r['p_act']:.4f}  η={r['eta']:+.2f} "
-              f"[{r['eta_lo']:+.2f},{r['eta_hi']:+.2f}]{star}  "
-              f"Δ={r['delta']:+.2f} [{r['d_lo']:+.2f},{r['d_hi']:+.2f}]{nf}")
+              f"合成[{r['eta_c_lo']:+.2f},{r['eta_c_hi']:+.2f}]{star} "
+              f"(boot[{r['eta_lo']:+.2f},{r['eta_hi']:+.2f}])  "
+              f"Δ={r['delta']:+.2f} "
+              f"boot[{r['d_lo']:+.2f},{r['d_hi']:+.2f}] "
+              f"合成[{r['dc_lo']:+.2f},{r['dc_hi']:+.2f}]  {pt}／{sig}")
 
 
 # ──────────────────────────────────────────────────────── Figure 3
@@ -473,6 +497,12 @@ def figure3():
                    edgecolors=PALETTE["measured"], lw=0.8, zorder=4)
 
     # 污染对照点 —— 全图最关键的一点，绝不能被图例盖住
+    #
+    # 【口径说明】这里的 2.2% 是**含 err 行**口径，与上方 10 个干净点一致
+    # （pair_arms 不剔 err 行）。同图比较必须同口径，所以这是对的。
+    # 但注意 DATA_PROVENANCE.md 的 Table 6 用的是**剔 err 行**口径，
+    # 同一个数是 1.3%（不对称倍数 17.5× 而非 10.6×）。
+    # 两处口径不同但各自内部自洽，引用时务必注明，不要交叉混用。
     ax.scatter([2.2], [22.8], marker="X", s=60, color=PALETTE["L3"], zorder=6)
     ax.annotate("claude-opus-5 BEFORE fix\n(reasoning_trace bug)\n"
                 "blank 2.2% → 22.8%",

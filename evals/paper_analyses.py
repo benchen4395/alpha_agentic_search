@@ -246,6 +246,14 @@ def eta_bootstrap(n_boot=5000, seed=20261020):
         sd_tot = (sd_boot ** 2 + EXEC_SD_PP ** 2) ** 0.5
         dc_lo, dc_hi = delta - 1.96 * sd_tot, delta + 1.96 * sd_tot
 
+        # η 的合成 CI：η = delta/pred，pred 是确定量（由 p 与 k 算出，
+        # 不含抽样误差），所以 η 的不确定性全部来自 delta，
+        # 直接按 |pred| 缩放即可。
+        # 必须同时提供，否则图 (a) 用裸 bootstrap CI、图 (b) 用合成 CI，
+        # 两幅图会对同一档给出相反的显著性结论。
+        sd_eta = sd_tot / abs(pred) if pred else float("nan")
+        eta_c_lo, eta_c_hi = eta - 1.96 * sd_eta, eta + 1.96 * sd_eta
+
         results.append(dict(
             tag=tag, p_set=p_set, p_act=p_act, n=n,
             bl_acc=bl / n * 100.0, al_acc=al / n * 100.0,
@@ -254,6 +262,7 @@ def eta_bootstrap(n_boot=5000, seed=20261020):
             pred=pred, eta=eta, eta_lo=lo, eta_hi=hi,
             d_lo=d_lo, d_hi=d_hi,
             sd_boot=sd_boot, sd_tot=sd_tot, dc_lo=dc_lo, dc_hi=dc_hi,
+            sd_eta=sd_eta, eta_c_lo=eta_c_lo, eta_c_hi=eta_c_hi,
         ))
     return results
 
