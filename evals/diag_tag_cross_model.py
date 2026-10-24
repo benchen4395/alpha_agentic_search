@@ -193,7 +193,7 @@ def main() -> int:
                     # 不计入空答率分母。
                     rsp = None
                     last_err = None
-                    for _try in range(3):
+                    for _try in range(5):
                         try:
                             rsp = cli.chat.completions.create(
                                 model=model, messages=msgs,
@@ -201,7 +201,7 @@ def main() -> int:
                             break
                         except Exception as e:
                             last_err = e
-                            time.sleep(2 * (_try + 1))   # 2s, 4s
+                            time.sleep(3 * (_try + 1))   # 3/6/9/12/15s
                     if rsp is None:
                         print("    %-16s 第%d次 💥 %s: %s"
                               % (name, attempt, type(last_err).__name__,
