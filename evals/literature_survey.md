@@ -490,3 +490,140 @@ inference settings 表，逐模型列 温度 / provider / 引擎 / 调用日期�
         Claw-Eval(2604.06132)、Terminal-Bench(2601.11868)、
         HAL(2510.11977)。均为 benchmark 资产类，与本文方法论主张
         交集小，优先级低于上面三项未勾选条目。
+
+---
+
+## 11. 🔴 新框架文献定位（2026-10-25）：C1 是否已被人做过
+
+> 本节服务于 `PAPER_FRAME.md` 的 C1–C4 框架（度量有效性批判），
+> 与 §1–§10 的旧框架（η / 故障注入）不是同一篇论文的定位。
+> 旧节保留作为引用素材库。
+
+### 11.1 检索范围
+
+| 方向 | 检索词样例 | 结果 |
+|---|---|---|
+| harness × model 交互 | harness model interaction confound attribution | 概念被承认，无隔离实验 |
+| 单 token / 格式致灾难失败 | XML tag empty output single delimiter ablation | **零命中**（最接近是 Structure Tax） |
+| 模型别名漂移 | silent model updates behavioral drift same alias | 有 2 篇直接相关 |
+| max_tokens / 推理预算混杂 | token cap truncation measurement artifact | 有 1 篇高度同构 |
+| 空答 / 弃权 / 截断的分母处理 | abstention finish_reason length denominator | 有明确先例 |
+
+### 11.2 结论：**C1 的概念被承认，但 C1 的实验没人做过**
+
+**概念层面已被承认**（所以不能声称「首次发现 harness 与模型会交互」）：
+
+1. **2605.23950**（Tulane et al.）在方差分解里**写了** interaction 项：
+   `Var(B) = MV + HV + interaction`。但原文明确：
+   > *"We do not estimate these metrics on the 3×3 grid. Instead, we
+   > specify them as reporting requirements for future harness-aware
+   > evaluations."*
+
+   → **交互项是被定义但未被估计的**。这是本文最精确的定位缺口。
+
+2. **2606.09498 Self-Harness**（上海 AI Lab）整篇方法建立在
+   "a harness that works well for one model may be suboptimal for
+   another" 之上，但把模型特异的 harness 敏感性当作**优化机会**
+   （为每个模型搜最优 harness），而非**效度威胁**。无隔离实验。
+
+3. **Princeton SAGE** trends 页面原话：
+   > *"the same scaffold may not interact with all models in the same way,
+   > complicating the separation of model from scaffold attribution"*
+
+   → 已是 survey/blog 级的公认说法。**本文不能把它当新观察卖。**
+
+**实验层面无人占位**（这才是 C1 可卖的东西）：
+
+| C1 的具体做法 | 现有文献是否做过 |
+|---|---|
+| (a) 把效应钉到**单个 XML 分隔符 token**，带干净对照臂 | ❌ 无 |
+| (b) **机制签名** `stop` + `reasoning_tokens=0` 区分「不生成」与「生成过多被截断」 | ❌ 无 |
+| (c) 框定为**单侧摧毁一个实验臂、朝着待检验假设的方向伪造零结果** | ❌ 无 |
+| (d) 同别名跨期复测该机制是否时间稳定 | ❌ 无 |
+
+→ **定位句**：2605.23950 把 interaction 项写进了报告规范却没有估计它；
+本文给出该项的一个**最小可复现实例**，并证明它不只是方差，而是
+**能单侧摧毁实验臂的效度威胁**。
+
+### 11.3 最近的竞品：2610.12056 Structure Tax（PayPal）
+
+**事实**：输出 schema 的字段顺序 (A,R) vs (R,A) 造成灾难性退化 ——
+GSM8K XML 在 (A,R) 下 **10.98%**，(R,A) 下 83–87%。用自回归因果性解释
+（答案字段在推理字段之前 → 模型必须先承诺答案）。
+附录 A.3 报告 free-form 空抽取率 29.8% / 45.2%，归因于 Gemma3-4B parser bug。
+
+**与 C1 的三点结构性差异**：
+
+| | Structure Tax | 本文 C1 |
+|---|---|---|
+| 扰动位置 | **输出** schema 的字段顺序 | **输入** prompt 里的一个分隔符标签 |
+| 度量 | accuracy | blank rate（+ 机制签名） |
+| 机制解释 | 自回归承诺顺序 | 未给因果机制，只给可复现触发条件 |
+| 时间维度 | ❌ 无 | ✅ 同别名跨期复测（C4） |
+| 效度框定 | 「选 schema 要小心」 | 「它会朝假设方向伪造零结果」 |
+
+⚠️ **风险**：审稿人可能说「这就是 Structure Tax 的另一个实例」。
+**应对**：承认同属 format sensitivity 谱系，但强调本文的增量是
+**(输入侧 + 单 token + 机制签名 + 时间不稳定性)** 这个组合，
+且 Structure Tax 恰好**没有**时间维度 —— 而 C4 证明这类诊断会过期。
+
+**必引**：Sclar et al. ICLR 2024（format spurious features）作为谱系源头。
+
+### 11.4 C4 的邻居（两篇，需在 Related Work 处理）
+
+1. **Silent Updates: Measuring and Closing the Post-Deployment
+   Disclosure Gap**（AIES）—— 部署后行为漂移与披露缺口。
+   与 C4 同方向，但关注**披露制度**，不做机制级复测。
+
+2. **Same Prompt, Different Answer: Exposing the Reproducibility
+   Illusion in Large Language Model APIs**（Research Square, 2026-03-13）
+   —— 直接命中 C4 的主题。⚠️ **尚需核 scope**：若它已做同别名跨期
+   复测，C4 的新颖性需退到「被复测的对象是一个已定位的故障机制，
+   而非一般准确率」。
+
+→ **C4 的差异化点（当前判断）**：上述两篇测的是**性能/答案漂移**；
+C4 测的是**诊断结论本身的漂移** —— 我们先定位了一个机制（C1），
+11 天后复测发现 18 格中 3 格方向翻转，即
+**根因诊断会过期**。这是 meta 层的，目前未见占位。
+
+### 11.5 §5(f) max_tokens 两侧封堵的文献支撑
+
+**2609.38699 Budget Boundary Effects in Test-Time Mathematical
+Reasoning**（Yantong AI，NeurIPS 2026 Workshop）—— 与 §5(f) 高度同构。
+
+可直接引用的三条：
+
+1. **它也只把 `finish_reason=stop` 计入合格池**：
+   > *"Only returned records with `finish_reason=stop` and a valid parsed
+   > answer enter either selector."*
+
+   → 为本文「错误行不计入分母」「det 签名用 finish_reason」提供同口径先例。
+
+2. **它观测到截断地板（truncation floor）**：high archive 下
+   768/2400 的首次回答直接撞 32,768 token 生成上限 → 弃权率
+   在所有预算档上恒为 **32.00%**。原文强调这是
+   *"an observed consequence of the inherited generation cap and our
+   eligibility rule, not a parsing bug"*。
+
+   → 与 §5(f) 的「max_tokens 太小 → `finish=length` 截断」同一现象，
+   且它同样坚持**不把它说成模型能力**。
+
+3. **它主张预算曲线必须联合声明 cap / realized cost / eligible
+   candidates / stopping rule / selector**。
+   → 可引为「本文要求披露 max_tokens 可行窗口」的制度性先例。
+
+⚠️ 但差异要写清：它的 cap 是**成本会计选择**（strict vs advisory），
+本文的 max_tokens 是**可行窗口可能为空集** —— qwen3.8-flash
+阈值在 8000 以下、截断在 4000，**两侧封堵、无可行解**。
+后者是比「选哪个停止规则」更强的不可测性主张。
+
+### 11.6 对写作的直接影响
+
+| 主张 | 是否可写 | 措辞约束 |
+|---|---|---|
+| 「首次发现 harness 与模型交互」 | ❌ 禁止 | 概念已被 SAGE / 2605.23950 / Self-Harness 承认 |
+| 「首次估计 2605.23950 定义但未估计的 interaction 项」 | ✅ 可写 | 需注明是**最小实例**而非完整 3×3 估计 |
+| 「首次把该效应钉到单个分隔符 token」 | ✅ 可写 | 检索未见占位，但措辞用「据我们所知」 |
+| 「首次给出区分不生成/截断的机制签名」 | ✅ 可写 | 同上 |
+| 「首次证明根因诊断会随别名漂移而过期」 | ⚠️ 待核 | 取决于 Same Prompt, Different Answer 的 scope |
+| 「首次报告 max_tokens 可行窗口可为空集」 | ✅ 可写 | 2609.38699 做了预算会计，但未报空集 |
