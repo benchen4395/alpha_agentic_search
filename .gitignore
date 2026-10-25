@@ -77,3 +77,11 @@ evals/out/
 
 # IDE 产物
 .myflicker/
+
+# LaTeX 中间产物
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.blg
+paper/*.bbl
+paper/example_paper.pdf
