@@ -161,6 +161,41 @@ for n, c in enumerate(cases):      # 外层是题
 | `multimodel/gaia_claude-opus-5_x2.json` 的 agentloop 臂 | `<reasoning_trace>` 标签致 22.8% 空答（commit `9214b01` 已修）|
 | `*.PREFIX-think-bug.json` | 缺 `think=False`，思维链吃光 `num_predict`，~30% 空答（commit `44fe190` 已修）|
 
+### 论文八期隔离网格与宽集复现（采集于初稿之后）
+
+论文正文的八期序列与 `sec:wide` 宽集不是初稿里的数据，是在初稿完成后按同一
+预注册规则补测的。两者的存量文件、采集时间与口径如下，任何人可据此重算。
+
+**八期隔离网格**（`evals/out/blank_diag/`，只取 `model in {None, "claude-opus-5"}`）：
+
+| 期 | 文件 | 日期 | 每格重复 | 有效调用 |
+|---|---|---|---|---|
+| R1 | `diag_report.json` | 10-14 | 2 | 35 |
+| R2 | `tag_cross_model.json` + `tag_gaia095_backfill.json` | 10-25 | 4（096 的两格为 2、3） | 69 |
+| R3 | `epoch_20261027_reps10.json` | 10-27 | 10 | 180 |
+| R4 | `_void_node_change/epoch_20261028_reps10.json` | 10-28 | 10 | 180 |
+| R5 | `epoch_20261031_reps10.json` | 10-31 | 10 | 180 |
+| R6 | `epoch_20261102_reps10.json` | 11-02 | 10 | 180 |
+| R7 | `epoch_20261103_reps10.json` | 11-03 | 10（两格 9/8） | 177 |
+| R8 | `epoch_20261104_reps10.json` | 11-04 | 10 | 180 |
+
+合计 1181 次有效调用，331 条空答记录全部带签名 `σ`
+（`finish_reason=="stop"` 且 `reasoning_chars==0`），331/331。
+
+**未纳入的三期**：`epoch_20261030_*`（10-30 两批，距 10-29 20:00–22:00 的
+节点变更仅 4.1 与 18.6 小时）、`epoch_20261101_split*`（11-01，本方中断导致
+120+60 两段拼接）。排除规则与代价见论文正文该段。
+
+**E7 宽集**（`epoch_20261026_wide.json` / `epoch_20261104_wide.json`）：
+28 题 × 3 变体（①/③/④），每次每格 3 次左右。10-26 为 254 次调用
+（85/85/84），11-04 为 248 次（84/84/80），两次均无 error。
+触发组 44/170 → 168/168（p=3.1e-55），对照组 3/84 → 3/80（p=1.000）；
+按题计 14/28 → 28/28，14 进 0 出，McNemar p=1.2e-4。
+剔除三道网格题后 30/150 → 150/150（p=2.8e-55），仍无题丢失。
+
+**复现脚本**：`evals/analyze_series8.py`、`evals/numbers_series8.py`、
+`evals/analyze_e7.py`、`evals/run_wide_e7.py`；绘图 `paper/make_data_figures.py`。
+
 ### 六个已修缺陷：完整清单与净差影响（论文 Table 6）
 
 > 这张表是论文方法论主张的证据基础。每一行都给出**修复前后的净差**，
