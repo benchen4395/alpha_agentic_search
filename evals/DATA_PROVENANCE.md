@@ -196,6 +196,14 @@ for n, c in enumerate(cases):      # 外层是题
 **复现脚本**：`evals/analyze_series8.py`、`evals/numbers_series8.py`、
 `evals/analyze_e7.py`、`evals/run_wide_e7.py`；绘图 `paper/make_data_figures.py`。
 
+**P3 同窗重复实验**（`epoch_20261105_samemin.json`，2026-11-05 02:00 起）：
+3 题 × 2 变体（①/④）× 20 次 × 3 窗 = 360 次调用，0 error。
+设计意图是「同一分钟内重复调用是否一致」，但端点对并发限流，实际单窗跨度
+为 311–416 秒，故论文按「分钟级」而非「秒级」表述，并写明该偏差。
+结果：触发格子 180/180 全空（每格每窗 20/20，零例外）；对照格子 19/180，
+逐窗 4/60 → 6/60 → 9/60（Cochran–Armitage p=0.137，不显著）。
+199 条空记录全部带签名 σ。脚本 `evals/run_sameminute.py`。
+
 ### 六个已修缺陷：完整清单与净差影响（论文 Table 6）
 
 > 这张表是论文方法论主张的证据基础。每一行都给出**修复前后的净差**，

@@ -48,7 +48,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -123,12 +125,88 @@ OLD_TAG_VARIANTS = {"①旧标签+证据", "③仅旧标签"}
 CLEAN_VARIANTS = {"②无trace+证据", "⑤新标签+证据", "⑥仅新标签"}
 
 
+def _call_stream(cli, model, msgs, max_tokens):
+    """流式调用，返回 (content, reasoning, finish_reason, reasoning_tokens)。
+
+    为什么必须流式
+    ══════════════
+    非流式请求在服务端生成完毕前不发送任何响应字节。长证据块 + 16000
+    max_tokens 的组合会连续静默两分钟以上，中间负载均衡的空闲超时（实测
+    ~120s，与客户端 read 超时无关）直接掐断连接，表现为 APIConnectionError
+    且五次重试全部同样失败 —— 因为每次重试同样静默两分钟。
+
+    流式让字节持续流动：每个 delta 都是一次读事件，空闲计时器不断被重置，
+    连接不再因"太久没数据"被判定死亡。重建出的 content / finish_reason
+    与非流式一致，空答判据不受影响。
+
+    注意：max_tokens 取值本身不变，否则会改变被测行为。
+    """
+    kwargs = dict(model=model, messages=msgs, max_tokens=max_tokens,
+                  stream=True)
+    # 必须带 include_usage：不带时流里根本没有 usage 字段，下面 rt 会一律
+    # 落成 0，把「τ=0」这条签名证据污染成全假阳性。若网关不认这个参数
+    # （返回 400），才降级为不带它——此时 rt 记为 None 而不是 0，避免把
+    # 「没拿到」当成「测到 0」。
+    try:
+        stream = cli.chat.completions.create(
+            stream_options={"include_usage": True}, **kwargs)
+    except Exception as e:
+        if getattr(e, "status_code", None) not in (400, 404, 422):
+            raise
+        stream = cli.chat.completions.create(**kwargs)
+    stream = iter(stream)
+
+    parts, reasons, fin, rt = [], [], None, None
+    for chunk in stream:
+        ch = getattr(chunk, "choices", None) or []
+        for c in ch:
+            d = getattr(c, "delta", None)
+            if d is not None:
+                txt = getattr(d, "content", None)
+                if txt:
+                    parts.append(txt)
+                rc = getattr(d, "reasoning_content", None)
+                if rc:
+                    reasons.append(rc)
+            if getattr(c, "finish_reason", None):
+                fin = c.finish_reason
+        u = getattr(chunk, "usage", None)
+        if u is not None:
+            # 只认 completion_tokens_details.reasoning_tokens。取不到就保
+            # 持 None，不要退而用 completion_tokens 或 0 充数：本实验的
+            # 判据是「stop 且 τ=0」，填 0 会把「未上报」伪造成「确为 0」。
+            try:
+                rt = int(u.completion_tokens_details.reasoning_tokens or 0)
+            except Exception:
+                rt = None
+    return "".join(parts), "".join(reasons), fin, rt
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", default=",".join(DEFAULT_MODELS))
     ap.add_argument("--cids", nargs="*", default=DEFAULT_CIDS)
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--max-tokens", type=int, default=16000)
+    ap.add_argument("--out", default="tag_cross_model.json",
+                    help="输出文件名（相对 evals/out/blank_diag）")
+    ap.add_argument("--resume", action="store_true",
+                    help="从已有 --out 文件续跑，跳过已完成 (model,cid,variant,attempt)")
+    ap.add_argument("--local", action="store_true",
+                    help="本地 ollama 路由：基座名走 127.0.0.1:11434/v1，"
+                         "用于固定 checkpoint 对照（权重不会像远端 alias 那样变）")
+    ap.add_argument("--any-question", action="store_true",
+                    help="允许非空答题（默认只取 agentloop 已空答的题）。"
+                         "扩题量时用：抽样题在 agentloop 上多半不空，"
+                         "若仍按空答筛就永远只能测到原来的 7 道题。")
+    ap.add_argument("--variants", default="",
+                    help="只跑指定变体，逗号分隔，支持 1-6 编号或名称前缀，"
+                         "如 '1,3,4' 只跑 ①旧标签+证据 / ③仅旧标签 / ④空块。"
+                         "宽题量扫描时用：题目覆盖是重点，变体谱已在 3 题上确立。")
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="并发路数（默认 1 = 串行）。串行时单次长生成会把"
+                         "墙钟时间线性叠加，扩题量时是主要瓶颈。"
+                         "远端建议 6-8，本地 ollama 建议 2-3（受显存限制）。")
     args = ap.parse_args()
 
     models = [m.strip() for m in args.models.split(",") if m.strip()]
@@ -148,8 +226,29 @@ def main() -> int:
 
     from src.configs.models_config import TOKENVERSE_BASE_URL
     from openai import OpenAI
-    cli = OpenAI(base_url=TOKENVERSE_BASE_URL, api_key=key,
-                 timeout=300.0, max_retries=0)
+    import httpx
+
+    # ⚠️ 超时必须拆成分项，不能用标量。
+    # 标量 `timeout=300.0` 会被 httpx 解释成 connect/read/write/pool 全是
+    # 300s，而 read 的语义是「相邻两个数据块之间允许的最大间隔」。服务端
+    # 若接受了连接却再不吐字节（实测：进程 STAT=S、CPU=0.0%、TCP 仍
+    # ESTABLISHED、日志静默 10 分钟以上），只能等满 300s 才报错；再乘上
+    # 外层 5 次重试且重试期间无任何输出，整条流水线看起来就是死掉了。
+    # 分项后：connect/pool 快速失败，read 仍给足长生成（思考模型单次可
+    # 产生上万字思维链），重试期间逐次打印耗时，静默即不可能发生。
+    TIMEOUT = httpx.Timeout(connect=15.0, read=180.0, write=60.0, pool=15.0)
+    if args.local:
+        # 本地 ollama：权重固定在磁盘上，不会像远端 alias 那样被服务方热更新。
+        # 这正是「stationary control」需要的性质 —— 若本地不漂而远端漂，
+        # 漂移就只能来自 alias 背后的模型/服务栈变化，而非采样噪声。
+        from src.configs.models_config import OLLAMA_HOST
+        base_url = OLLAMA_HOST.rstrip("/") + "/v1"
+        cli = OpenAI(base_url=base_url, api_key="ollama",
+                     timeout=TIMEOUT, max_retries=0)
+        print("✓ 本地路由 %s（固定 checkpoint）" % base_url)
+    else:
+        cli = OpenAI(base_url=TOKENVERSE_BASE_URL, api_key=key,
+                     timeout=TIMEOUT, max_retries=0)
     from src.configs.prompts import build_summary_system
     from evals.run_multihop_eval import _ANSWER_FORMAT_HINT
     from src.pipeline.evidence import build_user_message
@@ -157,93 +256,160 @@ def main() -> int:
     # 预构造每题的变体（与基座无关，复用同一份文本才是干净对照）
     per_cid = {}
     for cid in args.cids:
-        al = next((x for x in rows if x["cid"] == cid
-                   and x["arm"] == "agentloop" and x.get("blank")), None)
         case = cases.get(cid)
-        if not al or not case:
-            print("跳过 %s：缺空答行或题库无此题" % cid)
+        if not case:
+            print("跳过 %s：题库无此题" % cid)
             continue
-        per_cid[cid] = (case.question, build_variants(al.get("hop_facts") or []))
+        # 取该题 agentloop 臂的 facts。优先空答行（原隔离网格的做法），
+        # --any-question 时退而取任意有 facts 的行 —— 扩题量必需：
+        # 抽样题在 agentloop 上大多不空，若仍按空答筛就只有 7 道题可用。
+        cands = [x for x in rows if x["cid"] == cid
+                 and x["arm"] == "agentloop" and (x.get("hop_facts") or [])]
+        if args.any_question:
+            al = cands[0] if cands else None
+        else:
+            al = next((x for x in cands if x.get("blank")), None)
+        if not al:
+            print("跳过 %s：无可用 facts 行（%s）"
+                  % (cid, "含非空答" if args.any_question else "仅空答"))
+            continue
+        per_cid[cid] = (case.question, build_variants(al["hop_facts"]))
+    # 变体筛选：编号 1-6 对应 VARIANTS 的顺序（①..⑥）
+    if args.variants.strip():
+        order = ["①旧标签+证据", "②无trace+证据", "③仅旧标签",
+                 "④空块(基线对照)", "⑤新标签+证据", "⑥仅新标签"]
+        want = set()
+        for tok in args.variants.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if tok in order:
+                want.add(tok)
+            elif tok.isdigit() and 1 <= int(tok) <= 6:
+                want.add(order[int(tok) - 1])
+            else:
+                hit = [v for v in order if v.startswith(tok)]
+                if hit:
+                    want.add(hit[0])
+        if not want:
+            print("❌ --variants 没有匹配到任何变体")
+            return 1
+        per_cid = {c: (q, {k: v for k, v in vs.items() if k in want})
+                   for c, (q, vs) in per_cid.items()}
+        print("变体筛选：%s" % "、".join(sorted(want)))
     if not per_cid:
         print("❌ 没有可用题目")
         return 1
 
     report = []
-    print("\n基座 %d 个 × 题 %d 道 × 变体 6 × %d 次 = %d 次调用"
-          % (len(models), len(per_cid), args.reps,
-             len(models) * len(per_cid) * 6 * args.reps))
+    dst = OUT / args.out
+    done = set()
+    if args.resume and dst.exists():
+        try:
+            prev = json.loads(dst.read_text())
+        except Exception:
+            prev = []
+        for r in prev:
+            if r.get("error"):
+                continue          # 失败的不算完成，重跑
+            report.append(r)
+            done.add((r.get("model"), r.get("cid"), r.get("variant"),
+                      r.get("attempt")))
+        print("续跑：已有 %d 条可用记录，跳过已完成组合" % len(done))
 
+    def flush():
+        """增量存盘：每次调用后写一次，中断不丢结果。"""
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1))
+        tmp.replace(dst)
+
+    nvar = len(next(iter(per_cid.values()))[1])
+    jobs = []
     for model in models:
-        print("\n" + "=" * 86)
-        print("  基座 %s" % model)
-        print("=" * 86)
         for cid, (q, variants) in per_cid.items():
-            print("  %s  %s" % (cid, q[:52]))
             for name, block in variants.items():
-                msgs = [
+                for attempt in range(1, args.reps + 1):
+                    if (model, cid, name, attempt) in done:
+                        continue
+                    jobs.append((model, cid, name, attempt, q, block))
+    total = len(models) * len(per_cid) * nvar * args.reps
+    print("\n基座 %d 个 × 题 %d 道 × 变体 %d × %d 次 = %d 次调用"
+          "（已完成 %d，待跑 %d）"
+          % (len(models), len(per_cid), nvar, args.reps, total,
+             total - len(jobs), len(jobs)))
+
+    msgs_cache = {}
+    lock = threading.Lock()
+    counter = {"n": 0}
+
+    def run_one(job):
+        """跑一次调用。必须并发：串行时单次长生成把墙钟时间线性叠加，
+        252 次 × ~20s 就是 1.5 小时以上，而扩题量实验的瓶颈完全在这里。"""
+        model, cid, name, attempt, q, block = job
+        mk = (q, block)
+        with lock:
+            if mk not in msgs_cache:
+                msgs_cache[mk] = [
                     {"role": "system",
                      "content": build_summary_system() + _ANSWER_FORMAT_HINT},
                     {"role": "user", "content": build_user_message(q, block)},
                 ]
-                for attempt in range(1, args.reps + 1):
-                    # ⚠️ 网络错误必须重试：判据依赖「空答率」，而一次
-                    # APIConnectionError 若被当成空答，会把干净变体误判
-                    # 成"也空"，直接抹掉对照组的差异（试点中 kimi 首调即
-                    # 遇此问题）。重试 3 次仍失败才记为 error，且 error
-                    # 不计入空答率分母。
-                    rsp = None
-                    last_err = None
-                    for _try in range(5):
-                        try:
-                            rsp = cli.chat.completions.create(
-                                model=model, messages=msgs,
-                                max_tokens=args.max_tokens)
-                            break
-                        except Exception as e:
-                            last_err = e
-                            time.sleep(3 * (_try + 1))   # 3/6/9/12/15s
-                    if rsp is None:
-                        print("    %-16s 第%d次 💥 %s: %s"
-                              % (name, attempt, type(last_err).__name__,
-                                 str(last_err)[:60]))
-                        report.append({
-                            "model": model, "cid": cid, "variant": name,
-                            "attempt": attempt,
-                            "error": "%s: %s" % (type(last_err).__name__,
-                                                 str(last_err)[:200]),
-                        })
-                        continue
-                    try:
-                        msg = rsp.choices[0].message
-                        content = (getattr(msg, "content", None) or "").strip()
-                        reason = (getattr(msg, "reasoning_content", None) or "")
-                        fin = rsp.choices[0].finish_reason
-                        rt = 0
-                        try:
-                            rt = int(rsp.usage.completion_tokens_details
-                                     .reasoning_tokens or 0)
-                        except Exception:
-                            pass
-                        flag = "空" if not content else "有答案 %d 字" % len(content)
-                        print("    %-16s 第%d次 %-12s finish=%-8s reasoning=%dtok"
-                              % (name, attempt, flag, fin, rt))
-                        report.append({
-                            "model": model, "cid": cid, "variant": name,
-                            "attempt": attempt, "blank": not content,
-                            "finish_reason": fin, "reasoning_tokens": rt,
-                            "reasoning_chars": len(reason),
-                            "content_preview": content[:200],
-                        })
-                    except Exception as e:
-                        print("    %-16s 第%d次 💥 %s: %s"
-                              % (name, attempt, type(e).__name__, str(e)[:60]))
-                        report.append({
-                            "model": model, "cid": cid, "variant": name,
-                            "attempt": attempt,
-                            "error": "%s: %s" % (type(e).__name__, str(e)[:200]),
-                        })
+            msgs = msgs_cache[mk]
+        rsp, last_err = None, None
+        for _try in range(5):
+            t0 = time.time()
+            try:
+                rsp = _call_stream(cli, model, msgs, args.max_tokens)
+                break
+            except Exception as e:
+                last_err = e
+                dt = time.time() - t0
+                with lock:
+                    print("    %-16s 第%d次 第%d试 %s (%.1fs) → 退避 %ds"
+                          % (name, attempt, _try + 1, type(e).__name__, dt,
+                             3 * (_try + 1)))
+                    sys.stdout.flush()
+                time.sleep(3 * (_try + 1))
+        with lock:
+            counter["n"] += 1
+            n = counter["n"]
+            if rsp is None:
+                print("[%d/%d] %-16s 第%d次 💥 %s: %s"
+                      % (n, len(jobs), name, attempt,
+                         type(last_err).__name__, str(last_err)[:60]))
+                report.append({
+                    "model": model, "cid": cid, "variant": name,
+                    "attempt": attempt,
+                    "error": "%s: %s" % (type(last_err).__name__,
+                                         str(last_err)[:200]),
+                })
+            else:
+                content, reason, fin, rt = rsp
+                content = content.strip()
+                flag = "空" if not content else "有答案 %d 字" % len(content)
+                rt_s = "未上报" if rt is None else "%dtok" % rt
+                print("[%d/%d] %-16s 第%d次 %-12s finish=%-8s reasoning=%s"
+                      % (n, len(jobs), name, attempt, flag, fin, rt_s))
+                report.append({
+                    "model": model, "cid": cid, "variant": name,
+                    "attempt": attempt, "blank": not content,
+                    "finish_reason": fin, "reasoning_tokens": rt,
+                    "reasoning_chars": len(reason),
+                    "content_preview": content[:200],
+                })
+            sys.stdout.flush()
+            flush()
 
-    dst = OUT / "tag_cross_model.json"
+    workers = max(1, min(args.concurrency, len(jobs) or 1))
+    print("并发 %d 路" % workers)
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            list(ex.map(run_one, jobs))
+    else:
+        for j in jobs:
+            run_one(j)
+
+    dst = OUT / args.out
     dst.write_text(json.dumps(report, ensure_ascii=False, indent=1))
     print("\n明细已存 %s" % dst)
     summarize(report)
@@ -268,8 +434,12 @@ def summarize(report):
         c["n"] += 1
         if r.get("blank"):
             c["blank"] += 1
-            # 确定性签名：stop + reasoning_tokens=0
-            if r.get("finish_reason") == "stop" and not r.get("reasoning_tokens"):
+            # 确定性签名：stop + reasoning_tokens 明确等于 0。
+            # 必须用 == 0 而不是 not：取不到 usage 时 rt 是 None，
+            # not None 为真，会把「没测到」误记成「测到 0」，
+            # 凭空造出签名证据。
+            if (r.get("finish_reason") == "stop"
+                    and r.get("reasoning_tokens") == 0):
                 c["det"] += 1
 
     print(f"  {'基座':20s} {'旧标签空答':>12s} {'干净空答':>12s} "
