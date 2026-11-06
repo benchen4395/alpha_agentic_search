@@ -1135,6 +1135,57 @@ class TestDecideEmptyFallback:
         assert lp._decide(KnowledgeState(question="Q"), stats) is None
         assert stats.stop_reason == "end"
 
+    # ── 事件名契约 ──────────────────────────────────────────────── #
+    # 事件名是评测脚本与 `_decide` 之间唯一的接口。此前只有一句 emit，
+    # 名字一改，消费端就会**静默**收不到 —— 而收不到与"没发生"
+    # 在统计里长得一模一样（`_on_event` 的注释里记着同类事故：
+    # grep 到 0 次就以为 visit 从没被选中过，实际 25 跳里有 14 跳）。
+    # 所以这两个名字必须被测试钉住。
+    def test_empty_recover_emits_recover_kind(self, monkeypatch):
+        """有退路时发出 recover 事件，且 detail 就是回退目标。"""
+        import src.pipeline.agent_loop as mod
+        from src.pipeline.agent_loop import AgentLoop, LoopStats
+        from src.pipeline.knowledge import Hop, KnowledgeState
+
+        monkeypatch.setattr(mod, "llm_complete",
+                            lambda stage, prompt, **kw: "")
+        seen: list[tuple[str, str]] = []
+        lp = AgentLoop(retrieve_fn=lambda q, top_k=5: [],
+                       on_event=lambda k, t, d="": seen.append((k, d)))
+        st = KnowledgeState(question="Q")
+        st.trajectory.append(Hop(question="谁写了这本书？"))
+        act = lp._decide(st, LoopStats())
+
+        assert act is not None and act.kind == "search"
+        kinds = [k for k, _ in seen]
+        assert kinds == ["loop_decide_empty_recover"], (
+            f"回退必须发 recover 事件（区别于死路），实际 {kinds!r}")
+        assert seen[0][1] == "谁写了这本书？", (
+            f"detail 应是回退目标子问题，实际 {seen[0][1]!r}")
+
+    def test_empty_dead_end_emits_distinct_kind(self, monkeypatch):
+        """无路可退时发 dead_end 事件，与 recover 不同名。
+
+        两者若共用一个事件名、只靠中文文案区分，改一个字统计就归零。
+        """
+        import src.pipeline.agent_loop as mod
+        from src.pipeline.agent_loop import AgentLoop, LoopStats
+        from src.pipeline.knowledge import Hop, KnowledgeState
+
+        monkeypatch.setattr(mod, "llm_complete",
+                            lambda stage, prompt, **kw: "")
+        seen: list[str] = []
+        lp = AgentLoop(retrieve_fn=lambda q, top_k=5: [],
+                       on_event=lambda k, t, d="": seen.append(k))
+        st = KnowledgeState(question="Q")
+        # 槽位在，但已经搜过 → 回退候选不可用
+        st.trajectory.append(Hop(question="谁写了这本书？"))
+        st.note_search("谁写了这本书？")
+        assert lp._decide(st, LoopStats()) is None
+        assert seen == ["loop_decide_empty_dead_end"], (
+            f"无路可退必须发 dead_end 事件，实际 {seen!r}")
+
+
 
 class TestStrictJudge:
     """抽取式严格判分。

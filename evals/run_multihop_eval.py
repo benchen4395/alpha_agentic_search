@@ -487,13 +487,36 @@ def arm_agentloop(r: LayeredRetriever, q: str) -> tuple[str, dict]:
     # （实际 25 跳里有 14 跳是 visit）。**"查不到"和"没发生"是两件事**，
     # 而只有前者会让人做出错误判断。
     visit_log: list[str] = []
+    # 决策空返后的「回退」可观测。
+    #
+    # 这是与 visit 完全同构的一次漏洞，值得记下：`_emit` 在 agent_loop
+    # 里早就把 `loop_decide_empty*` 发出来了，但 `_on_event` 只认
+    # `loop_hop` / `loop_visit`，其余事件**静默丢弃**。后果是日志与
+    # 记录里 `grep` 出 0 次，而 0 次既可能是"没发生"，也可能是
+    # "发生了但没记"——我此前正是据此断定这条回退路径从未被观测到。
+    #
+    # 【为什么要分开记 recover 与 dead_end】
+    # 论文里"空返只是损失一回合、不是损失整题"的说法，其成立条件是
+    # `_decide` 找得到**尚未检索过的**未解决子问题。找不到时循环照旧
+    # 结束，此时空返是致命的。两种结局必须分开计数，否则"有退路"
+    # 与"没退路"会被混成一个数字，而那正是需要区分的差别。
+    recover_log: list[str] = []
+    dead_end_n = 0
 
     def _on_event(kind: str, title: str, detail: str = "") -> None:
+        nonlocal dead_end_n
         if kind == "loop_hop":
             hop_snaps.append({"n": len(hop_snaps) + 1, "query": detail})
         elif kind.startswith("loop_visit"):
             # 去掉 "loop_visit" 前缀：ok / failed / empty / ""（发起）
             visit_log.append(f"{kind[10:].lstrip('_') or 'start'}:{detail[:60]}")
+        elif kind == "loop_decide_empty_recover":
+            # 只记回退**目标**（就是接下来要检索的子问题），不记标题文案：
+            # 文案是给人读的，不是接口，统计不该依赖它。
+            recover_log.append(detail[:80])
+        elif kind == "loop_decide_empty_dead_end":
+            # 空返且无路可退 —— 这一跳是真的丢了。
+            dead_end_n += 1
 
     loop = AgentLoop(
         _retrieve,
@@ -585,6 +608,12 @@ def arm_agentloop(r: LayeredRetriever, q: str) -> tuple[str, dict]:
         "actions": stats.actions,
         # 深读明细（发起 / 成功 / 失败 / 空）。见 `_on_event` 的说明。
         "visits": visit_log,
+        # 决策空返后的回退目标（每次一回）。空列表 = 没有发生过回退，
+        # 与“发生过但没记”已不可混。
+        "recoveries": recover_log,
+        # 空返且确实无路可退的次数。它与 len(recoveries) 相加 =
+        # 决策步空返的总次数，这是该路径唯一的完全口径。
+        "dead_end": dead_end_n,
     }
 
 
@@ -668,11 +697,24 @@ def arm_agentloop_notrace(r: LayeredRetriever, q: str) -> tuple[str, dict]:
         return list(r.retrieve(sub_q, route_query=sub_q).passages)[:top_k]
 
     res = r.retrieve(q)
+    # 与 agentloop 臂保持同一口径的观测：若这里不接 `_on_event`，
+    # notrace 臂的 `recoveries` / `dead_end` 会恒为 0。而"恒为 0"
+    # 在表里与"该臂从不回退"无法区分 —— 正是本次要消灭的那类歧义。
+    recover_log: list[str] = []
+    dead_end_box = [0]
+
+    def _on_event(kind: str, title: str, detail: str = "") -> None:
+        if kind == "loop_decide_empty_recover":
+            recover_log.append(detail[:80])
+        elif kind == "loop_decide_empty_dead_end":
+            dead_end_box[0] += 1
+
     loop = AgentLoop(
         _retrieve,
         budget=Budget(max_llm_calls=config.AGENT_LOOP_MAX_LLM_CALLS,
                       max_seconds=LOOP_MAX_SECONDS),
         max_hops=config.AGENT_LOOP_MAX_HOPS,
+        on_event=_on_event,
     )
     try:
         state, stats = loop.run(q, seed_passages=list(res.passages))
@@ -704,6 +746,9 @@ def arm_agentloop_notrace(r: LayeredRetriever, q: str) -> tuple[str, dict]:
         "ops": stats.ops,
         "actions": stats.actions,
         "visits": [],
+        # 同 agentloop 臂：无条件写出，缺失与为零不可混。
+        "recoveries": recover_log,
+        "dead_end": dead_end_box[0],
     }
 
 
@@ -1220,6 +1265,12 @@ def _run_one_pass(cases, arm_names, r, rows: list[dict], rep: int,
                          "cov": meta["cov"], "subs": meta["subs"],
                          "cov_final": meta.get("cov_final", -1.0),
                          "visits": meta.get("visits", []),
+                         # 决策空返后的回退目标与死路计数。默认值必须是
+                         # `[]` / `0` 而不是 None：读表侧要能直接用
+                         # `len(...)` 与算术，而"字段缺失"与"计数为零"
+                         # 在下游必须可区分，所以两个键都无条件写出。
+                         "recoveries": meta.get("recoveries", []),
+                         "dead_end": meta.get("dead_end", 0),
                          "hop_facts": meta.get("hop_facts", []),
                          "actions": meta.get("actions", []),
                          "stop_reason": meta.get("stop_reason", ""),
@@ -1738,6 +1789,71 @@ def _report(rows: list[dict], arm_names: list[str]) -> None:
         print("   ⚠️ 这两行**不能直接相减当作 visit 的因果效应**："
               "loop 只在证据不足时才选 visit，\n      "
               "所以「有深读的题」本身就更难，存在选择偏倚。")
+
+    # 决策空返后的回退归因。
+    #
+    # 【这张表要回答什么】
+    # "空返只损失一回合、不是损失整题"这个说法有一个**可检验的前提**：
+    # `_decide` 拿回空串后，还能找到一个**尚未检索过的**未解决子问题
+    # 顶上。找不到时循环照旧结束 —— 同样的空返在那种情形下就是致命的。
+    # 所以 recover 与 dead_end 必须分开报，混成一个数字就把差别抹掉了。
+    #
+    # 【这条退路是可数且有上界的，已在代码上验证】
+    # `_run` 每发起一次检索就 `state.note_search()`（agent_loop.py:327），
+    # 而候选必须满足 `cand and not already_searched(cand)`。于是同一个
+    # 子问题**最多只能接续一次**，回退次数的上界是
+    # min(未解决槽位数, 剩余跳预算)。两个离线用例实测：
+    #   1 个槽位 → recover 1 次，随后 dead_end 1（第二跳无路可退）
+    #   3 个槽位 → recover 2 次（'Q one?'、'Q two?'），随后 max_hops 收工
+    # 这点对解读很关键：命中 p=5% 时决策阶段约占 16/45 的注入量，
+    # 而退路上界这么低，所以"超补偿"不可能主要来自这条退路 ——
+    # 它至多把损失削掉有限的一截。
+    #
+    # 【为什么现在才有这张表】
+    # 事件在 agent_loop 里一直有 emit，但 `_on_event` 只认 hop/visit，
+    # 其余静默丢弃。于是记录里这两个量恒为 0 —— 而 0 既可能是
+    # "从未发生"，也可能是"发生了但没记"。两种含义必须分开。
+    rr = [x for x in rows if x.get("recoveries") or x.get("dead_end")]
+    rr_arms = arm_names
+    # 【为什么要按"键是否存在"分两批报】
+    # 老批次的记录里根本没有 `recoveries` 这个键，读出来是缺失而不是 0。
+    # 若把两者都当 0 处理，就会得出"从未回退"的结论 —— 而那正是
+    # 本次要消灭的歧义：**"查不到"不等于"没发生"**。
+    # 【为什么逐条数“缺字段”而不是按 arm 判断】
+    # 同一个 arm 里可能新旧记录混放（埋点前后各跑一半）。按 arm 判会把
+    # 整臂归为“有新字段”，那些旧记录就会被当成 0 读进去。
+    lacking = [x for x in rows if "recoveries" not in x]
+    instrumented = [a for a in rr_arms
+                    if any("recoveries" in x for x in rows if x["arm"] == a)]
+    if instrumented:
+        print(f"\n{'='*88}\n决策空返后的回退（recover = 接上了，dead_end = 无路可退）\n{'='*88}")
+        print(f"{'arm':<10}{'事件数':>8}{'recover':>10}{'dead_end':>10}"
+              f"{'涉及题数':>10}{'该批答对':>10}")
+        for a in instrumented:
+            sel = [x for x in rows if x["arm"] == a]
+            nr = sum(len(x.get("recoveries") or []) for x in sel)
+            nd = sum(int(x.get("dead_end") or 0) for x in sel)
+            hit = [x for x in sel if x.get("recoveries") or x.get("dead_end")]
+            okr = sum(1 for x in hit if x.get("ok"))
+            print(f"{a:<10}{nr+nd:>8}{nr:>10}{nd:>10}"
+                  f"{len(hit):>10}{f'{okr}/{len(hit)}' if hit else '-':>10}")
+        if rr:
+            print(f"   {len(rr)} 题出现过空返事件。")
+        else:
+            print("   0 题出现空返事件 —— 这一批里决策从未返回空串。")
+        print("   ⚠️ recover 是**尝试**数，不是成功数：接上之后这一跳有没有"
+              "真拿到证据，\n      要看该题最终是否答对，而答对还受作答/抽取影响，"
+              "不能一对一归因。")
+        print("   ⚠️ dead_end > 0 说明存在「空返即终止」的题 —— 在那类题上"
+              "空返的影响\n      不是损失一回合，所以 recover 的比例只对 "
+              "dead_end = 0 的题成立。")
+        print("   ⚠️ 同一子问题最多接续一次（检索后即登记进 search_history），"
+              "\n      故 recover 的上界 = min(未解决槽位, 剩余跳预算)，"
+              "不是「空返次数」。")
+    if lacking:
+        print(f"\n⚠️ {len(lacking)} 条记录没有回退字段（跑在事件埋点之前），"
+              f"未计入上面的数：\n   缺失不等于为零 —— 那部分事件没有记录，"
+              f"不能读成“从未发生”。")
 
     print(f"\n{'='*88}\nGAIA 按 Level\n{'='*88}")
     print(f"{'arm':<10}" + "".join(f"{'L'+l:>16}" for l in ("1", "2", "3")))

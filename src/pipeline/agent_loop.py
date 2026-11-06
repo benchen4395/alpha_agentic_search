@@ -488,13 +488,20 @@ class AgentLoop:
                 for h in state.open_hops:
                     cand = (h.question or "").strip()
                     if cand and not state.already_searched(cand):
-                        self._emit("loop_decide_empty",
+                        # 【为什么分成两个 kind 而不是同一个 kind 两种文案】
+                        # 下游要数的是「回退**尝试了几次**」与「真的**接上了几次**」，
+                        # 这是两个不同的事件。此前两者共用一个 kind，只靠中文
+                        # detail 区分 —— 而 detail 是给人看的文本，不是接口：
+                        # 改一个字就会让统计静默归零，而且归零看起来和
+                        # “从未发生”一模一样。
+                        self._emit("loop_decide_empty_recover",
                                    "检索决策返回空，回退到未解决的子问题",
                                    cand)
                         stats.stop_reason = ""   # 没停，别留下误导的原因
                         return Action("search", cand)
-                self._emit("loop_decide_empty", "检索决策返回空",
-                           "疑似 max_tokens 不足或超时，且无可回退的子问题")
+                self._emit("loop_decide_empty_dead_end",
+                           "检索决策返回空，且无可回退的子问题",
+                           "疑似 max_tokens 不足或超时；本次决策未能接续")
             elif _END_RE.search(raw):
                 stats.stop_reason = "end"
             else:
