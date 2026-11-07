@@ -22,7 +22,7 @@ about which data are used, not about how the probability is formed. The loss is
 the Brier score averaged over the target reading's calls, which for count data is
 available in closed form: (b(1-p)^2 + (n-b)p^2) / n.
 
-Why the effective sample is 8 and not 126
+Why there are seven forecast targets and not 126 independent observations
 =========================================
 A per-cell version of this analysis yields 18 cells x 7 boundaries = 126 paired
 losses. Those are not independent: all 18 cells at one boundary forecast the same
@@ -88,9 +88,10 @@ def forecasts(seq):
 def sign_test(diffs):
     """Exact two-sided sign test. diffs < 0 means the first-named strategy wins."""
     from scipy.stats import binomtest
-    wins = sum(1 for d in diffs if d < 0)
-    n = len(diffs)
-    return wins, n, float(binomtest(wins, n, 0.5).pvalue)
+    nonzero = [d for d in diffs if abs(d) > 1e-12]
+    wins = sum(1 for d in nonzero if d < 0)
+    n = len(nonzero)
+    return wins, n, float(binomtest(wins, n, 0.5).pvalue) if n else 1.0
 
 
 def main() -> int:
@@ -118,7 +119,8 @@ def main() -> int:
     for a, b_ in (("last", "freeze"), ("cumul", "freeze"), ("cumul", "last")):
         d = [r["b_" + a] - r["b_" + b_] for r in rows]
         w, n, p = sign_test(d)
-        tests[f"{a}_vs_{b_}"] = dict(mean_diff=statistics.mean(d), wins=w, n=n, p=p)
+        tests[f"{a}_vs_{b_}"] = dict(mean_diff=statistics.mean(d), wins=w, n=n,
+                                    losses=n-w, ties=len(d)-n, p=p)
     d = [r["b_last"] - r["b_freeze"] for r in rows]
     worst = max(range(len(d)), key=lambda i: d[i])
 
@@ -157,7 +159,8 @@ def main() -> int:
     print()
     for k, v in tests.items():
         print(f"{k:16s} mean diff {v['mean_diff']:+.4f}  "
-              f"first-named better {v['wins']}/{v['n']}  sign p = {v['p']:.3f}")
+              f"first-named better {v['wins']}/{v['n']} non-tied; "
+              f"ties={v['ties']}  sign p = {v['p']:.3f}")
     print()
     print(f"largest single loss difference is at {rows[worst]['target']}: "
           f"{d[worst]:+.4f} of a total {sum(d):+.4f}")

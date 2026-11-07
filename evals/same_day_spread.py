@@ -9,22 +9,21 @@ between readings cannot be attributed to elapsed time rather than to the batch.
 Two periods in the repository do have several batches on one day:
 
   * Oct 30, `p2_batch1..4.json` -- 4 batches over 12:05-14:18, same model, same
-    three questions, 15 reps per cell. These calls sit inside the node-change
+    three questions, five calls per cell (15 per variant). These calls sit inside the node-change
     window the paper's exclusion rule removes, so they are *not* evidence about
     the mechanism. They are evidence about how much a trigger rate can move
     within one day, which is a question about variance rather than about cause.
   * Nov 7, `batch_20261107_A*.json` -- this session's own batches.
 
-Both are reported with the same estimator so the two periods are comparable, and
-neither is used to claim a date effect.
+The two periods use the same rate definition, but differ in repetitions and
+collection order. Neither is used to claim a date effect.
 
 What the table can and cannot support
 =====================================
-A within-day range larger than the between-reading range would mean the date
-label carries no information the batch label does not. The reverse would leave
-the time reading standing. With four batches on one day and three on another,
-this table can only describe how large the within-day spread gets; it cannot
-estimate a variance component with any precision, and nothing here is a test.
+Observed ranges and adjacent differences are descriptive summaries. Their ordering
+cannot identify date and batch effects, especially with different denominators,
+collection orders, and an excluded node-change period. Four batches on each of two
+days do not identify a general variance decomposition.
 
 Usage
 =====
@@ -76,9 +75,15 @@ def load_period(pattern, label):
         k, n = _rate(rows, TRIG_PREFIX)
         ck, cn = _rate(rows, CTRL_PREFIX)
         t0, t1 = _window(rows)
+        by_question = {}
+        for cid in sorted({r['cid'] for r in rows}):
+            subset = [r for r in rows if r['cid'] == cid]
+            qk, qn = _rate(subset, TRIG_PREFIX)
+            by_question[cid] = [qk, qn]
         out.append(dict(period=label, batch=Path(p).stem,
                         t0=t0, t1=t1, trig_k=k, trig_n=n,
-                        ctrl_k=ck, ctrl_n=cn, calls=len(rows)))
+                        ctrl_k=ck, ctrl_n=cn, calls=len(rows),
+                        by_question=by_question))
     return out
 
 
@@ -89,7 +94,7 @@ def main() -> int:
 
     groups = [
         ("Oct 30 (excluded window)", load_period(
-            str(ROOT / "evals/out/blank_diag/p2_batch[1-4].json"), "Oct30")),
+            str(ROOT / "evals/records/oct30_batches/p2_batch[1-4].json"), "Oct30")),
         ("Nov 7 (this session)", load_period(
             str(ROOT / "evals/records/batch_var/batch_20261107_A[0-9].json"), "Nov07")),
     ]
@@ -120,6 +125,12 @@ def main() -> int:
         ctrl_total = sum(r["ctrl_k"] for r in rows)
         ctrl_n = sum(r["ctrl_n"] for r in rows)
         print(f"  control pooled {ctrl_total}/{ctrl_n} in the same batches")
+        for cid in sorted({c for r in rows for c in r['by_question']}):
+            counts = [r['by_question'].get(cid, [0, 0]) for r in rows]
+            print(f"  {cid}: " + ', '.join(f'{k}/{n}' for k, n in counts))
+        if len(rates) > 1:
+            adjacent = [abs(b-a) for a, b in zip(rates, rates[1:])]
+            print(f"  mean adjacent absolute difference: {statistics.mean(adjacent):.1f} points")
         print()
         summary.append(dict(label=label, batches=len(rows),
                             rates=rates, spread=spread,
@@ -146,9 +157,9 @@ def main() -> int:
         print("(reading-level rates unavailable: %s)" % e)
 
     print()
-    print("Reading: a within-day spread comparable to the between-reading spread means")
-    print("the date label carries little the batch label does not. These are descriptions")
-    print("of spread, not tests, and the Oct 30 batches are inside the excluded window.")
+    print("Observed spread alone cannot separate date and batch effects.")
+    print("At an observed ceiling, zero sample spread does not establish zero latent variance.")
+    print("The Oct 30 batches remain excluded from the main inferential series.")
 
     if args.json:
         print(json.dumps(summary, indent=2))
