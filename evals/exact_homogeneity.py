@@ -107,12 +107,16 @@ def write_table(path, rows, bonf, draws=100000):
         m, e = f"{p:.1e}".split("e")
         return f"${m}\\times10^{{{int(e)}}}$"
 
-    def ext(p, floor):
+    def ext(p, floor, mark=""):
         if p >= 0.99:
             return "$1$"
         if p <= floor * 1.001:
-            return f"$<{floor_tex}$"
-        return f"${p:.3f}$" if p >= 1e-3 else sci(p)
+            body = f"<{floor_tex}"
+        elif p >= 1e-3:
+            body = f"{p:.3f}"
+        else:
+            body = sci(p)[1:-1]
+        return "\\mbox{${%s}%s$}" % (body, mark)
 
     floor = 1.0 / (draws + 1)
     expo = len(str(draws)) - 1
@@ -143,9 +147,9 @@ def write_table(path, rows, bonf, draws=100000):
         name = r["cid"] + " " + r["variant"][:1]
         for a, b in circ.items():
             name = name.replace(a, b)
-        mark = "$^{*}$" if (r["trigger"] and r["p_exact"] < bonf) else ""
+        mark = "^{*}" if (r["trigger"] and r["p_exact"] < bonf) else ""
         out.append(f"{name} & {grp} & {r['blanks']}/{r['calls']} & {r['Q']:.2f} & "
-                   f"{sci(r['p_asym'])} & {ext(r['p_exact'], floor)}{mark} \\\\")
+                   f"{sci(r['p_asym'])} & {ext(r['p_exact'], floor, mark)} \\\\")
     out += ["\\bottomrule", "\\end{tabular}", "\\end{table}"]
     Path(path).write_text("\n".join(out) + "\n")
 
