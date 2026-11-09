@@ -5,17 +5,22 @@
 # when the user looks the next morning. It polls rather than guessing a finish
 # time, and it does not touch the batch records: it only reads them.
 #
-# Usage: evals/watch_day.sh 20261109
+# Usage: evals/watch_day.sh 20261109 [max-minutes]
+#
+# max-minutes defaults to 480 (8 h). A date whose first slot is a day away needs
+# more: the reporter polls, so the only cost of a generous limit is a sleeping
+# process.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
 DAY=${1:?date tag}
+MAXMIN=${2:-480}
 PY=/opt/anaconda3/envs/search-agent/bin/python
 LOG=evals/out/blank_diag/day_${DAY}_log.txt
 REPORT=evals/out/blank_diag/day_${DAY}_REPORT.txt
 
-# give up after 8 hours; three batches plus gaps fit inside 7
-for _ in $(seq 1 480); do
+# give up after MAXMIN minutes; three batches plus gaps fit inside 7 hours
+for _ in $(seq 1 "$MAXMIN"); do
   if grep -q "=== day .* finished ===" "$LOG" 2>/dev/null; then break; fi
   sleep 60
 done
