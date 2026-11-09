@@ -54,9 +54,26 @@ written as such.
 
 | date | batches | trigger | control | informative? |
 |---|---|---|---|---|
-| Nov 7 | 4 (A1-A4, 9-37 min apart) | 240/240 | 5/72 | no |
-| Nov 9 | 3 (planned 17:00/20:00/23:00) | pending | pending | pending |
+| Nov 7 | 4 (A1-A4, 9-37 min apart) | 240/240 | 5/72 | no (trigger at ceiling) |
+| Nov 9 | 3 (17:00, 20:32, 23:25) | batch 1: 60/60 | batch 1: 7/59 | pending |
 
 Nov 7 was run before this rule was written and its four batches were spaced
 9-37 minutes apart rather than three hours, so it counts as one date with weak
 within-day spacing. It is included, not discarded, and the spacing is stated.
+
+## Note on scheduling (2026-11-09 20:30)
+
+The first launcher slept for three hours between batches. Batch 2 came five
+minutes late because the machine had been suspended and `sleep` counts time
+spent suspended. Absolute wall-clock polling replaced it (`run_day_scheduled.sh`).
+A second fault was caught at the same time: the scheduled launcher numbered its
+first batch 1 and resumed the finished batch 1 record instead of starting batch
+2, so it made one extra call into that file. No record was lost or duplicated
+-- the file still holds 119 valid records -- but the batch-number offset is now
+an explicit argument so the numbering cannot drift again.
+
+The empty-block control on GAIA-096 read 5/10 in batch 1. That cell's own history
+is 10/75 over the nine readings and 1/10, 4/10, 3/10 at the last three, so this
+is the cell's known drift and not a broken batch. It does mean the empty block
+cannot be used as a canary in the sense of "any blank means the batch is bad";
+the canary reading has to be per cell.
