@@ -215,7 +215,7 @@ def emit_latex(rows, agg, out_path):
              "with the blank rate in parentheses where the denominator is non-zero; "
              "\\texttt{--} marks a reading at which the cell was not sampled. The "
              "transport-error column is not printed because no written record carries an "
-             "error; five calls were never written at all (R7, GAIA-096 v and vi, nine "
+             "error; six calls were never written at all (R7, GAIA-096 v and vi, nine "
              "and eight records against ten; R9, three control cells at nine), and those "
              "denominators are short by that much, so a zero column would not mean no "
              "denominator was reduced. "
