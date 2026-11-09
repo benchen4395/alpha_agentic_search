@@ -140,7 +140,7 @@ def main() -> int:
                     default=["GAIA-008", "GAIA-095", "GAIA-096"])
     ap.add_argument("--batch", required=True, help="batch label, e.g. B1")
     ap.add_argument("--reps-trigger", type=int, default=10)
-    ap.add_argument("--reps-control", type=int, default=3)
+    ap.add_argument("--reps-control", type=int, default=10)
     ap.add_argument("--only", nargs="*", default=None,
                     help="restrict to these variant keys (for a cheap probe)")
     ap.add_argument("--max-tokens", type=int, default=16000)
@@ -271,6 +271,8 @@ def main() -> int:
                     % (i, len(tasks), el, el / i * (len(tasks) - i)))
 
     flush(report)
+    batch_meta["finished_at_ms"] = _now_ms()
+    batch_meta["wall_seconds"] = round(time.time() - started, 1)
     (OUT / args.out.replace(".json", ".meta.json")).write_text(
         json.dumps(batch_meta, ensure_ascii=False, indent=1))
 
