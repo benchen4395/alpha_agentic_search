@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""8 期序列的权威数字表。所有改稿数字必须来自这里，不得凭记忆。
+"""保留序列的权威数字表。所有改稿数字必须来自这里，不得凭记忆。
 
 进入规则（与论文一致，节点窗口经订正为 2026-10-29 20:00--22:00）：
   - 窗口内或窗口后 24h 内的读数排除；
@@ -36,6 +36,7 @@ SERIES = [
     ("R6", "Nov~2", ["epoch_20261102_reps10.json"], 10, 19),
     ("R7", "Nov~3", ["epoch_20261103_reps10.json"], 10, 20),
     ("R8", "Nov~4", ["epoch_20261104_reps10.json"], 10, 21),
+    ("R9", "Nov~8", ["epoch_20261108_reps10.json"], 10, 25),
 ]
 
 
@@ -91,7 +92,7 @@ def main() -> int:
                  100 * cb / cn, 100 * tb / tn - 100 * cb / cn, sig, bl))
 
     print("\n" + "=" * 96)
-    print("B. 触发组逐格（6 格 × 8 期）")
+    print("B. 触发组逐格（6 格 × %d 期）" % len(labels))
     print("%-10s %-8s %s" % ("题", "变体", "  ".join("%-7s" % k for k in labels)))
     print("-" * 96)
     seqs = {}
@@ -155,7 +156,7 @@ def main() -> int:
           % sum(1 for c, v, *_ in stable if v in TRIGGER))
 
     print("\n" + "=" * 96)
-    print("E. 分类（8 期）")
+    print("E. 分类（%d 期）" % len(labels))
     cls_cnt = defaultdict(int)
     for cid in CIDS:
         for v in ORDER:
@@ -181,7 +182,7 @@ def main() -> int:
                    if tuple(data[a][(cid, v)]) == tuple(data[b][(cid, v)]))
         print("  %s->%s  完全相同 %d/18" % (a, b, same))
 
-    out = BD / "SERIES8_NUMBERS.json"
+    out = BD / "SERIES_NUMBERS.json"
     out.write_text(json.dumps({
         "pooled": {k: pooled[k] for k in labels},
         "meta": meta,

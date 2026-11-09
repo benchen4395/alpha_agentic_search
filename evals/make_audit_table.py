@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Generate the cell-by-period audit table from the stored raw records.
 
-Every number in the emitted table is recomputed here from the eight retained
+Every number in the emitted table is recomputed here from the nine retained
 JSON files plus the two wide-set files. Nothing is copied from prose.
 
 The table carries one row per (question, variant, period). Columns that the
 stored records do not support are emitted as `--` rather than estimated, because
 the point of the audit is to separate what was recorded from what was inferred.
 
-Fields present in raw records (union over the eight files):
+Fields present in raw records (union over the nine files):
     model, cid, variant, attempt, blank, finish_reason, reasoning_tokens,
     reasoning_chars, content_preview, [ts]
 
@@ -31,7 +31,7 @@ import sys
 
 BD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out", "blank_diag")
 
-# (period label, file list, model_filter) -- the canonical eight-reading loader.
+# (period label, file list, model_filter) -- the canonical nine-reading loader.
 PERIODS = [
     ("R1", ["diag_report.json"], False),
     ("R2", ["tag_cross_model.json", "tag_gaia095_backfill.json"], False),
@@ -41,6 +41,7 @@ PERIODS = [
     ("R6", ["epoch_20261102_reps10.json"], True),
     ("R7", ["epoch_20261103_reps10.json"], True),
     ("R8", ["epoch_20261104_reps10.json"], True),
+    ("R9", ["epoch_20261108_reps10.json"], True),
 ]
 
 MODEL_OK = (None, "claude-opus-5")
@@ -195,8 +196,8 @@ def totals(rows):
 def emit_latex(rows, agg, out_path):
     """One row per cell, one column pair per reading.
 
-    The long form (cell x period, 161 rows) does not fit a page and, printed as
-    a float, is silently truncated; the wide form puts the eight readings side by
+    The long form (cell x period, one row per cell-reading) does not fit a page and, printed as
+    a float, is silently truncated; the wide form puts the nine readings side by
     side so the movement the section describes is visible as a row that changes.
     """
     variants = sorted({r["variant"] for r in rows})
@@ -214,9 +215,10 @@ def emit_latex(rows, agg, out_path):
              "with the blank rate in parentheses where the denominator is non-zero; "
              "\\texttt{--} marks a reading at which the cell was not sampled. The "
              "transport-error column is not printed because no written record carries an "
-             "error; three calls were never written at all (R7, GAIA-096 v and vi, nine "
-             "and eight records against ten), and those denominators are short by that "
-             "much, so a zero column would not mean no denominator was reduced. "
+             "error; five calls were never written at all (R7, GAIA-096 v and vi, nine "
+             "and eight records against ten; R9, three control cells at nine), and those "
+             "denominators are short by that much, so a zero column would not mean no "
+             "denominator was reduced. "
              "No prompt or template hash was stored for any reading, so byte-identity of "
              "the prompt across readings is a property of the code path and not an "
              "audited field; a serving alias is recorded from R2 onward and reads "
@@ -327,7 +329,7 @@ def emit_record_fields(out_path):
         "The interleaved re-measurement of Appendix~\\ref{app:validation} stores a "
         "per-call digest, so for that run the claim is checked rather than assumed.}",
         "\\label{tab:record-fields}",
-        "\\begin{tabular}{@{}lp{4.2cm}cc@{}}",
+        "\\begin{tabular}{@{}lp{3.6cm}cc@{}}",
         "\\toprule",
         "Reading & Source file(s) & Model & Timestamp \\\\",
         "\\midrule",

@@ -32,14 +32,14 @@ about which configuration is affected, so per-cell is the object that matches it
 pooled answers a different question. Both are reported and they need not order
 the strategies the same way.
 
-Why seven forecast targets and not 42 or 126
+Why eight forecast targets and not 48 or 144
 ===========================================
-Six trigger cells over seven boundaries give 42 cell-boundary forecasts, and all
-18 cells give 126. Neither is a count of independent observations: every cell at
+Six trigger cells over eight boundaries give 48 cell-boundary forecasts, and all
+18 cells give 144. Neither is a count of independent observations: every cell at
 one boundary forecasts the same date, and the date is the unit that varies. The
-count that matters is seven, of which the first is degenerate because all three
-strategies then rest on the same reading. The larger figures are reported only to
-show how far a naive count inflates.
+count that matters is eight, of which the first is degenerate because all three
+strategies then rest on the same reading, leaving seven informative targets. The
+larger figures are reported only to show how far a naive count inflates.
 
 Usage
 =====
@@ -211,7 +211,7 @@ def main() -> int:
               per.get(p, {}).get((cid, var), [0, 0])[1]) for p in periods]
         all_cell_boundary += sum(1 for t in range(1, len(periods)) if s[t][1] > 0)
 
-    power = {n: sign_power(n) for n in (6, 17, 37, 49)}
+    power = {n: sign_power(n) for n in (6, 7, 37, 49)}
 
     if args.json:
         print(json.dumps(dict(

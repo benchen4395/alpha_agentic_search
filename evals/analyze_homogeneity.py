@@ -58,6 +58,7 @@ PERIODS = [
     ("R6", ["epoch_20261102_reps10.json"], True),
     ("R7", ["epoch_20261103_reps10.json"], True),
     ("R8", ["epoch_20261104_reps10.json"], True),
+    ("R9", ["epoch_20261108_reps10.json"], True),
 ]
 MODEL_OK = (None, "claude-opus-5")
 TRIGGER = ("①旧标签+证据", "③仅旧标签")
