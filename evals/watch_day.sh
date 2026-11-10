@@ -61,7 +61,7 @@ for f in sorted(glob.glob('evals/out/blank_diag/batch_%s_B*.json' % day)):
 EOF
   echo
   echo "== date vs batch =="
-  "$PY" evals/analyze_date_vs_batch.py 2>&1 | tail -30
+  "$PY" evals/analyze_date_vs_batch.py </dev/null 2>&1 | tail -30
   echo
   echo "== stopping rule status =="
   "$PY" - "$DAY" <<'EOF'
