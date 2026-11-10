@@ -55,7 +55,16 @@ written as such.
 | date | batches | trigger | control | informative? |
 |---|---|---|---|---|
 | Nov 7 | 4 (A1-A4, 9-37 min apart) | 240/240 | 5/72 | no (trigger at ceiling) |
-| Nov 9 | 3 (17:00, 20:32, 23:25) | batch 1: 60/60 | batch 1: 7/59 | pending |
+| Nov 9 | 3 (17:00, 20:32, 23:25) | 180/180 | 18/178 | no (trigger at ceiling) |
+| Nov 10 | 3 (08:00, 11:00, 14:00, all on time) | 180/180 | 10/176 | no (trigger at ceiling) |
+| Nov 11 | 3 scheduled | — | — | pending |
+| Nov 12 | 3 scheduled | — | — | pending |
+| Nov 13 | 3 scheduled | — | — | pending |
+
+Three dates done, 600/600 trigger calls blank, not one trigger cell below 10/10
+in any of the ten batches. Under rule 2 this date set alone already points at
+the "cannot separate" outcome; the remaining three dates are being run because
+the rule says to, not because the answer looks likely to change.
 
 Nov 7 was run before this rule was written and its four batches were spaced
 9-37 minutes apart rather than three hours, so it counts as one date with weak
@@ -77,3 +86,82 @@ is 10/75 over the nine readings and 1/10, 4/10, 3/10 at the last three, so this
 is the cell's known drift and not a broken batch. It does mean the empty block
 cannot be used as a canary in the sense of "any blank means the batch is bad";
 the canary reading has to be per cell.
+
+## Note on the GAIA-096 empty block (2026-11-10 15:00)
+
+Not part of the stopping rule; recorded because it changes what the control
+group can be used to say.
+
+Across the nine readings and the ten new batches, the empty block of GAIA-096
+shows a step, not a drift:
+
+| days | blank/valid | rate |
+|---|---|---|
+| Oct 14 - Nov 3 | 3/55 | 5.5% |
+| Nov 4 onward | 29/91 | 31.9% |
+
+Fisher exact p = 1.4e-4. The step is dated by the daily series: Oct 31 0/10,
+Nov 2 1/10, Nov 3 1/10, then Nov 4 4/10 and no return to the old level in the
+six days since. The empty blocks of GAIA-008 and GAIA-095 were 0/10 in every
+batch over the same window, so this is not a common cause shared by the control
+group -- it is specific to that one question.
+
+Checks that came back negative: batch-to-batch heterogeneity chi2 p = 0.60 (the
+elevation is a steady level, not batch noise); hour of day shows no ordering
+(30, 10, 38, 33, 0, 50, 22, 40 percent); position in the within-batch random
+order shows no trend. The prompt template and the context injection code were
+last changed in August and September, so no code change crosses Nov 4.
+
+This retires the "empty block as canary" wording. An empty block that moves from
+5.5 to 31.9 percent on its own cannot certify that a batch is healthy; any canary
+has to be read per cell, against that cell's own recent level.
+
+## Prompt-time confound, and what the probe decided (2026-11-10 16:00)
+
+`build_summary_system()` injects the live clock and city on every call, so the
+serialized system prompt is different in every batch. Confirmed from the records:
+`prompt_sha256` is constant within a batch and different across batches for the
+same cell. This was already true in the nine readings -- it is not a change
+introduced for this design -- but it means the date and the timestamp written
+into the prompt are the same variable, and no analysis of these records can
+separate them.
+
+`evals/probe_clock_effect.py` tried to separate them: one cell (GAIA-096,
+empty block), 30 calls per arm, the three arms shuffled together inside one
+process, no retries folded into the report.
+
+| arm | blank/valid | rate |
+|---|---|---|
+| live clock | 13/30 | 43.3% |
+| frozen at 2026-11-10 | 5/30 | 16.7% |
+| frozen at 2026-10-27 | 3/30 | 10.0% |
+
+Frozen at the pre-step date the cell returns to something like its old level;
+live it is four times that. Fisher exact live vs frozen-old p = 0.0074,
+frozen-today vs frozen-old p = 0.71.
+
+Two things must be said about this result rather than left out:
+
+1. A stricter blank rule (a reply that is only `##` or `## 推理过` counts as
+   blank) moves the arms to 16/30, 9/30, 8/30 and the live-vs-old p to 0.064.
+   The direction is the same; the significance is not. The strict rule was
+   written after seeing which arm led, so it is not a pre-registered choice and
+   neither number should be quoted without the other.
+2. The live arm was rendered once at process start and reused for all 30 calls,
+   so the probe shows that a *different* timestamp value changes the blank rate.
+   It does not show that a *moving* clock does. The distinction matters and the
+   current run does not settle it.
+
+Consequence for the write-up: the date effect measured by these batches is
+partly the injected timestamp, at least for GAIA-096. The design as executed
+cannot tell the two apart. This is a limitation to state, not a result to
+explain away -- and the multi-date runs already cannot supply a positive answer
+because the trigger cells never left the ceiling.
+
+## State when paused (2026-11-10 17:00)
+
+Nov 11, 12, 13 are scheduled at 08:00, 11:00, 14:00 each, one scheduler and one
+reporter process per date, plus `keep_awake.sh` renewing the sleep assertion
+until the Nov 13 log says finished. Nothing else is queued. On resume: run
+`evals/analyze_date_vs_batch.py`, fill in the record table, and decide between
+rule 1 and rule 2 from what the six dates actually show.
