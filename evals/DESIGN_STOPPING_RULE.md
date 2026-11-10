@@ -165,3 +165,15 @@ reporter process per date, plus `keep_awake.sh` renewing the sleep assertion
 until the Nov 13 log says finished. Nothing else is queued. On resume: run
 `evals/analyze_date_vs_batch.py`, fill in the record table, and decide between
 rule 1 and rule 2 from what the six dates actually show.
+
+## Round 2 of the clock probe launched (2026-11-10 22:39)
+
+330 calls: 3 cells (096, 095, 008) x 3 arms x 30, plus a 5-point dose curve on
+096 over frozen instants, all interleaved. The analysis order is fixed in
+`evals/PROBE_CLOCK_PREREG.md` before the run. `evals/watch_probe_r2.sh` waits
+for the completion banner and scores it into
+`evals/out/blank_diag/probe_clock_r2_REPORT.txt`; if the probe dies without the
+banner the report says so instead of scoring a partial run.
+
+Progress at 23:24 was 115/330 with no transport failures. It runs overnight and
+does not touch the Nov 11 schedule, which starts at 08:00.
