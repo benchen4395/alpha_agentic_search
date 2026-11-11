@@ -118,6 +118,11 @@ has to be read per cell, against that cell's own recent level.
 
 ## Prompt-time confound, and what the probe decided (2026-11-10 16:00)
 
+> **Superseded 2026-11-11.** Round 2 did not reproduce the effect below and the
+> claim is withdrawn. See "Round 2 result" at the end of this file and
+> `evals/PROBE_CLOCK_PREREG.md`. The section is kept as written so the record
+> shows what was believed and why it changed.
+
 `build_summary_system()` injects the live clock and city on every call, so the
 serialized system prompt is different in every batch. Confirmed from the records:
 `prompt_sha256` is constant within a batch and different across batches for the
@@ -177,3 +182,29 @@ banner the report says so instead of scoring a partial run.
 
 Progress at 23:24 was 115/330 with no transport failures. It runs overnight and
 does not touch the Nov 11 schedule, which starts at 08:00.
+
+## Round 2 result: the clock claim is withdrawn (2026-11-11 12:10)
+
+Round 2 (330 calls, moving arm re-rendered every call, 90 distinct prompts over
+90 calls) was null on its pre-registered primary comparison: GAIA-096 moving
+8/30 vs frozen at 2026-10-27 5/30, Fisher p = 0.532 (strict rule 0.552). All six
+Holm-adjusted secondary tests were 1.000; GAIA-095 and GAIA-008 stayed near zero
+in every arm. Details and the reasoning are in `evals/PROBE_CLOCK_PREREG.md`.
+
+What changes in this file's earlier conclusions:
+
+- **Withdrawn:** "the date effect measured by these batches is partly the
+  injected timestamp". There is no evidence for it once the probe is repeated
+  with the design fixed. The prompt still differs across batches because the
+  clock is injected -- that is a fact about the records -- but nothing shows the
+  difference affects the outcome.
+- **Strengthened:** the GAIA-096 step is not carried by the date line. Frozen
+  at dates before the step (10-14 and 10-27) the cell read 13/50 = 26.0%,
+  against 3/55 = 5.5% in the live series before 11-04 (Fisher p = 0.0054).
+  Putting an old date into the prompt does not restore the old rate.
+- **Unchanged:** the "empty block as canary" wording stays retired. The cell
+  moved on its own and the cause is still unidentified.
+
+For the paper this leaves one observation and no mechanism: one control cell
+stepped on or about 2026-11-04 and stayed there, the other control cells did
+not move, and the injected date is ruled out as the carrier.
