@@ -85,3 +85,61 @@ the reuse, and the paper drops the claim rather than reporting round 1 alone.
   that silently replaces it.
 - The primary comparison is not changed after seeing the numbers. If it must
   change, the change goes in a new dated section below and the original stays.
+
+## Result and retraction (written 2026-11-11 12:10, after scoring)
+
+Round 2 ran 2026-11-10 22:39 to 2026-11-11 00:32: 330 calls, 1 transport
+failure (one dose-curve call at 2026-11-07), scored by
+`evals/score_clock_round2.py` in the order fixed above. Full output:
+`evals/out/blank_diag/probe_clock_r2_REPORT.txt`.
+
+The moving arm sent 90 distinct prompts over 90 calls, so the design did what
+it was meant to do: the clock really did move between calls.
+
+**Primary comparison, GAIA-096 moving vs frozen_old**
+
+| rule | moving | frozen_old | Fisher p |
+|---|---|---|---|
+| runner | 8/30 = 26.7% | 5/30 = 16.7% | 0.532 |
+| strict | 9/30 = 30.0% | 6/30 = 20.0% | 0.552 |
+
+**Secondary family:** all six Holm-adjusted p = 1.000 under both rules.
+GAIA-095 read 0/30, 1/30, 0/30 and GAIA-008 read 0/30 in all three arms.
+
+**Dose curve, GAIA-096, runner rule:** 10-14 8/20, 10-27 5/30, 11-03 6/20,
+11-07 6/19, 11-10 8/30. Not monotone; every point lies between 17 and 40
+percent and every interval overlaps every other.
+
+### Decision, as the rule above requires
+
+Round 2 is null on the primary comparison. Per the pre-registration, the
+round-1 claim -- that the injected timestamp drives GAIA-096's empty-block blank
+rate -- is withdrawn. It is not reported in the paper as a finding or as a
+limitation. Round 1 alone is not reported either.
+
+Why round 1 looked significant: the two frozen arms carried byte-identical
+prompts in both rounds (sha `de08c6ca70fb` and `db7ebb9f48dc`), and their
+round-to-round differences are within noise (3/30 vs 5/30, p = 0.71; 5/30 vs
+8/30, p = 0.53). The live arm moved from 13/30 to 8/30 (p = 0.28). Round 1's
+0.0074 came from the high end of the live arm and the low end of the frozen-old
+arm landing in the same 30-call sample. Nothing in the records points to a
+different explanation.
+
+### What the probe does establish
+
+The frozen arms set at dates **before** the 2026-11-04 step -- 10-14 and
+10-27 -- read 13/50 = 26.0% together. Before 11-04 the same cell read 3/55 =
+5.5% in the live series (Fisher p = 0.0054). Writing an old date into the prompt
+does not bring the old rate back. So the step in GAIA-096's empty block is not
+carried by the injected date line: whatever changed on or around 11-04 changed
+outside the prompt text. This is a negative result about one candidate cause,
+and it is worth keeping because it closes that explanation.
+
+### Defect found while checking the record
+
+`frozen_block()` writes the weekday as a constant 星期二. That is correct for
+10-27, 11-03 and 11-10, and wrong for 10-14 (a Wednesday) and 11-07 (a
+Saturday). Those two dose points therefore carried an internally inconsistent
+date. They are not used in the primary or secondary comparisons, both of which
+involve only 10-27 and 11-10, so no tested conclusion depends on them. The two
+points are still flagged wherever the dose table is shown.
