@@ -208,3 +208,39 @@ What changes in this file's earlier conclusions:
 For the paper this leaves one observation and no mechanism: one control cell
 stepped on or about 2026-11-04 and stayed there, the other control cells did
 not move, and the injected date is ruled out as the carrier.
+
+## Deviation from the stopping rule: stopping at 6 dates (decided 2026-11-12 15:45)
+
+The rule above has two exit conditions. Neither will be met, so we are
+deviating, and this section is written *before* the sixth date runs so that the
+reason cannot be fitted to the result.
+
+**Condition 1 is unreachable by construction.** It requires at least two
+informative dates, defined as a date on which some trigger cell falls below
+10/10 in some batch. The trigger cells had never once fallen below 10/10 in the
+history behind this design -- that is what made the ceiling the premise of the
+whole exercise. Writing a stopping condition that depends on the ceiling lifting
+was a mistake in the design, made on 2026-11-09, not a discovery about the data.
+
+**Condition 2 would require four more dates** (to reach the cap of 10) which
+add nothing. Between-date and between-batch variance for the trigger group are
+exactly zero at five dates and will be exactly zero at ten; the permutation and
+bootstrap tests return p = 1 by construction either way. The only quantity that
+would sharpen is the empty-block control on GAIA-096, whose interval narrows from
+[22.1, 37.6] to about [23.5, 35.4] per cent, a change that alters no claim.
+
+**Decision.** Run the sixth date (2026-11-13) and stop. Six dates, eighteen
+batches, 1140 trigger calls.
+
+**What may and may not be claimed as a result.** It may be stated that the
+trigger group returned an empty body on every call across six dates and eighteen
+batches, and that this bounds the per-request escape rate at 2.5e-3 one-sided.
+It may not be stated that the pre-registered ten-date protocol was executed, that
+the date-vs-batch variance was estimated, or that six dates establish stability
+more strongly than bounding it. Any reader comparing this file to the plan of
+2026-11-09 should see the deviation and its date, which is the purpose of
+writing it here.
+
+The precedent in "What will not be done" -- no dates dropped after the fact for
+being at the ceiling -- still holds. Nothing is dropped; the series simply ends
+three dates early, with the shortfall stated.
