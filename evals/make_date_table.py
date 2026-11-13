@@ -172,7 +172,8 @@ def main() -> int:
 all twelve cells and is independently scheduled; the trigger cells take ten calls
 per batch throughout, while the control cells take three calls per batch on 11-07
 and ten from 11-09 on. From 11-10 the three batches of a date start at 08:00,
-11:00 and 14:00; 11-07 and 11-09 ran four and three batches at irregular times.
+11:00 and 14:00, except the first batch of 11-13, which started at 10:04 after the
+machine slept through its slot; 11-07 and 11-09 ran four and three batches at irregular times.
 Trigger pools variants \textcircled{1} and \textcircled{3} of the three
 questions; the empty-block control is split because one of its three questions
 moved on 2026-11-04 and the other two did not. The pre-step row is that cell in
