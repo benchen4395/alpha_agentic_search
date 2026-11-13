@@ -282,3 +282,15 @@ because the fix has to be stated: `caffeinate -i` (no `-s`) plus
 
 Batch 1 will be re-run. Its start time will therefore differ from the other
 batches of that date, and the record will carry the deviation in its `note`.
+
+## Reversal of the 11-13 exclusion (recorded 2026-11-14 04:00)
+
+The earlier section above said the paper "does not discuss 2026-11-13 at all".
+That is withdrawn. Excluding the date had no ground outside its own outcome --
+unlike the Oct 29 node change, no serving event is on record -- and it
+contradicted REPLICATE_PREREG.md ("It is not dropped for being inconvenient").
+The paper now reports 11-13 batch by batch in the date table, below and not
+pooled into the five-date total, in a paragraph headed as a suspected serving
+change with the cause unidentified (`sec:nov13`). The five-date 960/960 and its
+nominal bound are unchanged. The 11-14 re-run (RECHECK_20261114_PREREG.md) is
+reported alongside 11-13 whatever it shows, and does not replace it.
