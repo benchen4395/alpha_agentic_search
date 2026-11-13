@@ -244,3 +244,22 @@ writing it here.
 The precedent in "What will not be done" -- no dates dropped after the fact for
 being at the ceiling -- still holds. Nothing is dropped; the series simply ends
 three dates early, with the shortfall stated.
+
+## Nov 13 batch 1 lost to a power-state bug (recorded 2026-11-13 10:05)
+
+`keep_awake.sh` renews `caffeinate -i -s`. The `-s` flag prevents system sleep
+only **on AC power**; on battery it does nothing, and this machine's battery
+setting is `sleep 1`. The machine was on battery (68 percent, discharging) when
+the 08:00 slot arrived, so it slept, woke at 09:42, and the first batch started
+102 minutes late. By then the network was not yet usable: all 120 calls raised
+`APIConnectionError`, the breaker tripped at 0/120, and the batch wrote a single
+aborted record. Nothing wrong with the model or the prompts -- a connectivity
+test at 10:01 succeeded in 2.7 s.
+
+This is an operational failure, not a data point. It is recorded here because a
+gap in the date series has to be visible rather than silently patched, and
+because the fix has to be stated: `caffeinate -i` (no `-s`) plus
+`sudo pmset -a sleep 0` or the machine on AC, since only those hold on battery.
+
+Batch 1 will be re-run. Its start time will therefore differ from the other
+batches of that date, and the record will carry the deviation in its `note`.

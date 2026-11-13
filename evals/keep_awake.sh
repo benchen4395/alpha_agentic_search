@@ -21,10 +21,13 @@ while :; do
       "$(date '+%Y-%m-%d %H:%M:%S')" "$LAST" >>evals/out/blank_diag/keep_awake_log.txt
     exit 0
   fi
-  # -i: no idle sleep, -s: no system sleep on AC.
-  # Run in the background and renew every 45 s against a 120 s assertion, so a
-  # new assertion exists before the old one lapses. Running it in the
-  # foreground here would block for the full 120 s and leave a gap.
-  caffeinate -i -s -t 120 &
+  # -i only. `-s` asserts PreventSystemSleep, which macOS honours on AC power
+  # and silently ignores on battery; this machine's battery profile is
+  # `sleep 1`, so with `-s` alone the machine slept through the 2026-11-13
+  # 08:00 slot and lost the batch. PreventUserIdleSystemSleep is the assertion
+  # that holds on battery, so it is the one to maintain.
+  # Renewed every 45 s against a 120 s assertion, in the background, so a new
+  # assertion exists before the old one lapses.
+  caffeinate -i -t 120 >/dev/null 2>&1 &
   sleep 45
 done
