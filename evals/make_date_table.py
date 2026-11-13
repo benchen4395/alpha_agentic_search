@@ -178,9 +178,10 @@ Trigger pools variants \textcircled{1} and \textcircled{3} of the three
 questions; the empty-block control is split because one of its three questions
 moved on 2026-11-04 and the other two did not. The pre-step row is that cell in
 the nine-reading series before 2026-11-04. Asterisks mark dates with fewer than
-three batches. The last rows give 11-13 batch by batch; it is not pooled into the
-total because the trigger group fell within the day and the form of the blanks
-changed with it (Section~\ref{sec:dates}).}
+three batches. The last rows give 11-13 batch by batch, with its two repeats in
+Table~\ref{tab:nov13}: it is not pooled into the total because the trigger group fell
+within that day, so a pooled figure would hide the trajectory
+(Section~\ref{sec:nov13}).}
 \label{tab:dates}
 \setlength{\tabcolsep}{3pt}
 \begin{tabular}{@{}lrrrrr@{}}
