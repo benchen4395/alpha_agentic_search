@@ -54,7 +54,11 @@ def load(paths):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--glob", default=str(ROOT / "evals/out/blank_diag/batch_2026*.json"))
+    # Scheduled batches only: *_A1.json, *_B3.json. Replicate files are not
+    # date-series batches and are never pooled into this table.
+    ap.add_argument("--glob", default=str(ROOT / "evals/out/blank_diag/batch_2026*_[AB][0-9].json"))
+    ap.add_argument("--exclude-dates", default="",
+                    help="comma-separated YYYY-MM-DD dates left out of the table")
     ap.add_argument("--out", default=str(ROOT / "paper/tab_dates.tex"))
     ap.add_argument("--min-batches", type=int, default=3,
                     help="a date with fewer batches than this is reported as incomplete")
@@ -64,6 +68,10 @@ def main() -> int:
     args = ap.parse_args()
 
     rows = load(sorted(glob.glob(args.glob)))
+    skip = {d.strip() for d in args.exclude_dates.split(",") if d.strip()}
+    if skip:
+        print("  excluding dates: %s" % ", ".join(sorted(skip)))
+        rows = [r for r in rows if r[0] not in skip]
     if not rows:
         print("no records")
         return 1
@@ -138,20 +146,23 @@ def main() -> int:
 \begin{table}[t]
 \centering
 \footnotesize
-\caption{The trigger group against the control group, by date and batch. Each
-date is three independently scheduled batches of twenty calls per cell, separated
-by three hours; the four variant columns pool the cells of their group, except
-that the empty-block control is split because one of its three questions moved on
-2026-11-04 and the other two did not. The trigger group returns an empty body on
-every call of every date. The pre-step row is the live series before that date,
-included because the probe described in Appendix~\ref{app:closedloop} shows that
-writing an earlier date into the prompt does not restore the earlier rate.
-Asterisks mark dates with fewer than three batches.}
+\caption{The trigger group against the control group, by date. Each batch submits
+all twelve cells and is independently scheduled; the trigger cells take ten calls
+per batch throughout, while the control cells take three calls per batch on 11-07
+and ten from 11-09 on. From 11-10 the three batches of a date start at 08:00,
+11:00 and 14:00; 11-07 and 11-09 ran four and three batches at irregular times.
+Trigger pools variants \textcircled{1} and \textcircled{3} of the three
+questions; the empty-block control is split because one of its three questions
+moved on 2026-11-04 and the other two did not. The pre-step row is that cell in
+the nine-reading series before 2026-11-04. Asterisks mark dates with fewer than
+three batches.}
 \label{tab:dates}
+\setlength{\tabcolsep}{4pt}
 \begin{tabular}{@{}lrrrrr@{}}
 \toprule
-Date & Batches & Trigger & \multicolumn{1}{c}{Empty block} & \multicolumn{1}{c}{Empty block} & New label \\
- & & & \multicolumn{1}{c}{096} & \multicolumn{1}{c}{008, 095} & + evidence \\
+Date & Batches & Trigger & \multicolumn{2}{c}{Empty block} & New label \\
+\cmidrule(lr){4-5}
+ & & & 096 & 008, 095 & + evidence \\
 \midrule
 """ + body + "\n" + "\n".join(tail) + r"""
 \bottomrule

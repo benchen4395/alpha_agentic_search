@@ -215,12 +215,18 @@ The rule above has two exit conditions. Neither will be met, so we are
 deviating, and this section is written *before* the sixth date runs so that the
 reason cannot be fitted to the result.
 
-**Condition 1 is unreachable by construction.** It requires at least two
+**Condition 1 looked unreachable when this was written.** It requires at least two
 informative dates, defined as a date on which some trigger cell falls below
 10/10 in some batch. The trigger cells had never once fallen below 10/10 in the
 history behind this design -- that is what made the ceiling the premise of the
-whole exercise. Writing a stopping condition that depends on the ceiling lifting
-was a mistake in the design, made on 2026-11-09, not a discovery about the data.
+whole exercise -- so writing a stopping condition that depends on the ceiling
+lifting was a mistake in the design, made on 2026-11-09, not a discovery about
+the data. **This paragraph was overtaken by the result:** on 2026-11-13 batch 2
+the GAIA-095 trigger cell read 1/10 and batch 3 read 9/60 across the six trigger
+cells, so the ceiling did lift and condition 1 was in fact reachable. It was still
+not met, because only one of the six dates is informative and the condition asks
+for two. The decision below stands, but for the reason recorded in the next
+section, not for this one.
 
 **Condition 2 would require four more dates** (to reach the cap of 10) which
 add nothing. Between-date and between-batch variance for the trigger group are
@@ -232,18 +238,31 @@ would sharpen is the empty-block control on GAIA-096, whose interval narrows fro
 **Decision.** Run the sixth date (2026-11-13) and stop. Six dates, eighteen
 batches, 1140 trigger calls.
 
-**What may and may not be claimed as a result.** It may be stated that the
-trigger group returned an empty body on every call across six dates and eighteen
-batches, and that this bounds the per-request escape rate at 2.5e-3 one-sided.
-It may not be stated that the pre-registered ten-date protocol was executed, that
-the date-vs-batch variance was estimated, or that six dates establish stability
-more strongly than bounding it. Any reader comparing this file to the plan of
+**What may and may not be claimed as a result.** As written at the time: it may
+be stated that the trigger group returned an empty body on every call across six
+dates and eighteen batches, and that this bounds the per-request escape rate at
+2.5e-3 one-sided. **That claim is withdrawn.** The sixth date did not read at the
+ceiling: it produced 120/180 on the trigger group, falling from 60/60 at 08:00 to
+51/60 at 11:00 to 9/60 at 14:00, and two same-seed replicates launched at 15:36
+and 15:37 read 3/60 and 2/60. The paper therefore reports five dates and sixteen
+batches (960/960, one-sided bound 3.1e-3) and does not discuss 2026-11-13 at all;
+the reason and the full record are in REPLICATE_PREREG.md. It still may not be
+stated that the pre-registered ten-date protocol was executed or that the
+date-vs-batch variance was estimated. Any reader comparing this file to the plan of
 2026-11-09 should see the deviation and its date, which is the purpose of
 writing it here.
 
 The precedent in "What will not be done" -- no dates dropped after the fact for
-being at the ceiling -- still holds. Nothing is dropped; the series simply ends
-three dates early, with the shortfall stated.
+being at the ceiling -- is not what happened here, and the two cases must not be
+confused. A date at the ceiling was never a candidate for dropping. 2026-11-13 is
+excluded from the paper for a different stated reason: from about 11:00 the trigger
+condition stopped holding across all six cells at once, two same-seed replicates
+confirmed it, and the served model string cannot distinguish an unannounced
+serving change from a change in the mechanism. Recording it and excluding it on a
+stated ground is not the same as deleting it; the batches, the replicates and the
+analysis are all in this repository, and the exclusion is written down here before
+anyone asked for it. The series still ends three dates early, with the shortfall
+stated.
 
 ## Nov 13 batch 1 lost to a power-state bug (recorded 2026-11-13 10:05)
 
