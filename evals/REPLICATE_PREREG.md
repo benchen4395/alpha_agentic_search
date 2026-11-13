@@ -57,3 +57,32 @@ Three explanations are live and the replicates separate two of them:
 - No additional replicates will be added after seeing these two in order to
   reach a preferred conclusion. If a third is run, its reason goes in a new
   dated section below and this one is left as written.
+
+## Result (recorded 2026-11-13 16:25)
+
+| run | time | trigger | control |
+|---|---|---|---|
+| B1 | 08:00 | 60/60 | 4/60 |
+| B2 | 11:00 | 51/60 | 2/59 |
+| B3 | 14:00 | 9/60 | 4/60 |
+| B3 replicate | 15:36 | 3/60 | 2/57 |
+| B1 replicate | 15:37 | 2/60 | 0/59 |
+
+Primary, B3 replicate vs original B3: Fisher p = 0.125 (the replicate is lower,
+not higher). B1 replicate vs original B1: p = 3.9e-32. Both replicates
+collapsed, which is the "condition on the whole serving path" row of the table.
+"B3 drew badly" and "something about that one run" are both excluded.
+
+The blanks also changed form. Every trigger blank before 11:00 returned in about
+2 s with finish=stop and no reasoning. Of the five replicate trigger blanks only
+one is under 10 s; four sit at 52-87 s, near the 90 s client timeout, and may be a
+different failure path. Counted by the fast-stop signature, the mechanism fired
+1/120 in the replicates.
+
+Cause is not identified. The served alias read `claude-opus-5` throughout and the
+gateway returns no fingerprint, so an unannounced backend change cannot be
+confirmed or excluded. Under the paper's own exclusion rule a reading that cannot
+be attributed to the alias rather than to a change is set aside; this window
+must therefore be reported as "the trigger condition stopped holding, cause
+unidentified, a serving change not excluded", not as a measurement of the
+mechanism's non-stationarity. No further replicates were run (user decision).
