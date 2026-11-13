@@ -157,7 +157,7 @@ moved on 2026-11-04 and the other two did not. The pre-step row is that cell in
 the nine-reading series before 2026-11-04. Asterisks mark dates with fewer than
 three batches.}
 \label{tab:dates}
-\setlength{\tabcolsep}{4pt}
+\setlength{\tabcolsep}{3pt}
 \begin{tabular}{@{}lrrrrr@{}}
 \toprule
 Date & Batches & Trigger & \multicolumn{2}{c}{Empty block} & New label \\
