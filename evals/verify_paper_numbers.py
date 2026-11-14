@@ -248,6 +248,44 @@ add("gap 11-14 interval", "[%.1f, %.1f]" % (_grows["11-14"]["lo"], _grows["11-14
     "[-1.4, 9.4]")
 add("gap intervals disjoint",
     _grows["five stable dates"]["lo"] > _grows["11-14"]["hi"], "True")
+# Control sequence on 11-13, as stated in prose (6.7 / 3.4 / 0)
+add("gap 11-13 B1 control rate", "%.1f" % _grows["11-13 B1"]["ctrl"], "6.7")
+add("gap 11-13 B2 control rate", "%.1f" % _grows["11-13 B2"]["ctrl"], "3.4")
+add("gap 11-13 B3 control rate", "%.1f" % _grows["11-13 B3"]["ctrl"], "0.0")
+add("gap 11-13 B1 pp", "%.1f" % _grows["11-13 B1"]["gap"], "93.3")
+# Per-question audit (tab:gapcells)
+_spec3 = _ilu2.spec_from_file_location("_gapa", ROOT / "evals/make_gap_audit.py")
+_ga = _ilu2.module_from_spec(_spec3)
+_spec3.loader.exec_module(_ga)
+_cells = _ga.collect(_ga.load_files())
+def _qd(w, q):
+    kt, nt, kc, nc = _cells[(w, q)]
+    return 100 * (kt / nt - kc / nc)
+add("cells B2 Q008 d", "%.1f" % _qd("11-13 B2", "GAIA-008"), "100.0")
+add("cells B2 Q095 d", "%.1f" % _qd("11-13 B2", "GAIA-095"), "10.0")
+add("cells B2 Q096 d", "%.1f" % _qd("11-13 B2", "GAIA-096"), "88.9")
+add("cells B3 per-question d",
+    ", ".join("%.1f" % _qd("11-13 B3", q) for q in ("GAIA-008", "GAIA-095", "GAIA-096")),
+    "10.0, 0.0, 30.0")
+_maxdiff = 0.0
+for _w, _ in _ga.WINDOWS:
+    _qs = [q for (w, q) in _cells if w == _w]
+    _eq = sum(_qd(_w, q) for q in _qs) / len(_qs)
+    _maxdiff = max(_maxdiff, abs(_eq - _grows[_w]["gap"]))
+add("equal-weight vs pooled max |diff| <= 0.3", _maxdiff <= 0.3 + 1e-9, "True")
+_bd = []
+for _n in _ga.window_names(_ga.load_files(), "five"):
+    _a = _b = _c = _d = 0
+    for _r in json.loads((OUT / _n).read_text()):
+        if _r.get("error") or "blank" not in _r:
+            continue
+        if _r.get("variant") == _ga.TRIGGER:
+            _b += 1; _a += _ga.sig(_r)
+        elif _r.get("variant") == _ga.CONTROL:
+            _d += 1; _c += _ga.sig(_r)
+    _bd.append(100 * (_a / _b - _c / _d))
+add("five-date equal-weight over batches",
+    "%.1f (%.1f..%.1f)" % (sum(_bd) / len(_bd), min(_bd), max(_bd)), "96.3 (88.9..100.0)")
 
 # Five-date control split by question (prose: 50/255 and 9/528)
 _c96 = _o96 = _c96n = _o96n = 0
