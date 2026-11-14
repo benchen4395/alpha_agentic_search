@@ -80,14 +80,12 @@ def main() -> int:
 \setlength{\tabcolsep}{3pt}
 \caption{The 2026-11-13 batches as events, not rates. ``Schedule'': three planned
 batches; ``rep.'': a same-seed repeat launched later. Valid calls exclude transport
-failures. Column $\sigma$ counts blanks carrying the signature of
+failures. Column $\sigma$ counts trigger blanks carrying the signature of
 Eq.~\ref{eq:sig}---normal stop, empty visible content, no reasoning characters---and
-is the quantity the five earlier dates count; all %d blanks in these five batches carry it, so
-what changed on 11-13 is the rate and the latency, not the form of the event. Twelve further
-blanks in the same batches fell in the control cells and are counted in
-Table~\ref{tab:dates} rather than here.
-``Term.'' lists the terminal labels of the blanks. Blank and answer latency are medians in
-seconds.}
+is the quantity the five earlier dates count; all %d such blanks in these five batches carry it,
+so what changed on 11-13 is the rate and the latency, not the form of the event. Twelve further
+blanks in the same batches fell in the control cells and are not counted here.
+``Term.'' lists the terminal labels. Latencies are medians in seconds.}
 \label{tab:nov13}
 \begin{tabular}{@{}l l r r l r r r r@{}}
 \toprule

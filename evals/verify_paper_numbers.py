@@ -171,6 +171,109 @@ add("seven-date scheduled pool (informational)",
 
 add("escape bound", "%.1e" % (1 - 0.05 ** (1 / 960)), "3.1e-03")
 
+# ---------------------------------------------------------------- date vs batch
+# The permutation and bootstrap p-values in the paper are recomputed here rather
+# than copied, so a change to the file set or the seed shows up as a FAIL.
+import glob as _glob
+import importlib.util as _ilu
+import numpy as np
+
+_spec = _ilu.spec_from_file_location("_adb", ROOT / "evals/analyze_date_vs_batch.py")
+_adb = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_adb)
+
+
+def date_batch(include_reps):
+    """Replay analyze_date_vs_batch.py's rng stream for both groups."""
+    paths = [p for p in sorted(_glob.glob(str(OUT / "batch_2026*.json")))
+             if not p.endswith(".meta.json")]
+    if not include_reps:
+        paths = [p for p in paths if "replicate" not in Path(p).name]
+    rows = _adb.load(paths)
+    rng = np.random.default_rng(20261109)
+    out = {}
+    for group in ("T", "c"):
+        dates, batches, cells, num, den, band = _adb.cell_matrix(rows, group)
+        rate = np.divide(num, den, out=np.full_like(num, np.nan), where=den > 0)
+        ok = [j for j in range(len(cells)) if not np.isnan(rate[:, j]).any()]
+        rate = rate[:, ok]
+        _, p_date = _adb.perm_test_date(rate, band, len(dates), rng)
+        _, p_batch = _adb.boot_test_batch(rate, den[:, ok], band, len(dates), rng)
+        out[group] = (p_date, p_batch)
+    return out, len(rows)
+
+
+main_set, _ = date_batch(False)
+add("22-batch trigger date p", "%.2g" % main_set["T"][0], "0.00035")
+add("22-batch trigger batch p", "%.2g" % main_set["T"][1], "0.0002")
+add("22-batch control date p", "%.2g" % main_set["c"][0], "0.059")
+add("22-batch control batch p", "%.2g" % main_set["c"][1], "0.55")
+
+reps_set, _ = date_batch(True)
+add("24-batch trigger date p", "%.2g" % reps_set["T"][0], "0.0005")
+add("24-batch trigger batch p", "%.2g" % reps_set["T"][1], "0.0002")
+add("24-batch control date p", "%.2g" % reps_set["c"][0], "0.038")
+add("24-batch control batch p", "%.2g" % reps_set["c"][1], "0.44")
+
+# The whole point of demoting the replicates: the control date test must cross
+# alpha. If this relation ever stops holding, §7's wording is wrong.
+add("replicates flip control date test",
+    main_set["c"][0] >= 0.05 > reps_set["c"][0], "True")
+
+# ---------------------------------------------------------------- gap table
+# Both windows in tab:gap, recomputed rather than copied from the .tex.
+import importlib.util as _ilu2
+_spec2 = _ilu2.spec_from_file_location("_gap", ROOT / "evals/make_gap_table.py")
+_gap = _ilu2.module_from_spec(_spec2)
+_spec2.loader.exec_module(_gap)
+_grows = {r["label"]: r for r in _gap.collect(_gap.load_files())}
+
+# gap table now uses only the matched pair (i)/(v); numbers updated accordingly
+add("gap five-date pp", "%.1f" % _grows["five stable dates"]["gap"], "96.1")
+add("gap five-date lo", "%.1f" % _grows["five stable dates"]["lo"], "93.6")
+add("gap five-date hi", "%.1f" % _grows["five stable dates"]["hi"], "97.6")
+add("gap five-date control", "%d/%d" % (_grows["five stable dates"]["kc"],
+                                        _grows["five stable dates"]["nc"]), "15/389")
+add("gap 11-13 B2 pp", "%.1f" % _grows["11-13 B2"]["gap"], "66.6")
+add("gap 11-13 B2 lo", "%.1f" % _grows["11-13 B2"]["lo"], "44.0")
+add("gap 11-13 B2 trigger rate", "%.1f" % _grows["11-13 B2"]["trig"], "70.0")
+add("gap 11-13 B3 trigger rate", "%.1f" % _grows["11-13 B3"]["trig"], "13.3")
+add("gap five-date control rate", "%.1f" % _grows["five stable dates"]["ctrl"], "3.9")
+add("gap 11-13 B3 pp", "%.1f" % _grows["11-13 B3"]["gap"], "13.3")
+add("gap 11-13 B3 lo", "%.1f" % _grows["11-13 B3"]["lo"], "-0.6")
+add("gap 11-13 B3 hi", "%.1f" % _grows["11-13 B3"]["hi"], "29.7")
+add("gap repeats pp", "%.1f" % _grows["11-13 repeats"]["gap"], "-0.2")
+add("gap 11-14 pp", "%.1f" % _grows["11-14"]["gap"], "3.4")
+add("gap 11-14 interval", "[%.1f, %.1f]" % (_grows["11-14"]["lo"], _grows["11-14"]["hi"]),
+    "[-1.4, 9.4]")
+add("gap intervals disjoint",
+    _grows["five stable dates"]["lo"] > _grows["11-14"]["hi"], "True")
+
+# Five-date control split by question (prose: 50/255 and 9/528)
+_c96 = _o96 = _c96n = _o96n = 0
+for _f in sorted(OUT.glob("batch_2026*.json")):
+    if _f.name.endswith(".meta.json") or "replicate" in _f.name:
+        continue
+    if _f.name.split("_")[1] not in ("20261107", "20261109", "20261110",
+                                     "20261111", "20261112"):
+        continue
+    for _r in json.loads(_f.read_text()):
+        if _r.get("error") or _r.get("variant") not in CTRL:
+            continue
+        if _r.get("cid") == "GAIA-096":
+            _c96n += 1
+            _c96 += 1 if sig(_r) else 0
+        else:
+            _o96n += 1
+            _o96 += 1 if sig(_r) else 0
+add("five-date control 096", "%d/%d" % (_c96, _c96n), "50/255")
+add("five-date control other two", "%d/%d" % (_o96, _o96n), "9/528")
+
+# Escape bound: the paper compares bounds, not a bound to a point estimate.
+from scipy.stats import beta as _beta
+add("interleaved escape CP upper", "%.1e" % _beta.ppf(0.95, 4, 14400 - 3), "5.4e-04")
+add("escape bound ratio", "%.1f" % (3.116e-3 / _beta.ppf(0.95, 4, 14400 - 3)), "5.8")
+
 # ---------------------------------------------------------------- report
 print("=" * 74)
 bad = 0

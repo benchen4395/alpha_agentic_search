@@ -35,6 +35,16 @@ Usage
 =====
   python evals/analyze_date_vs_batch.py
   python evals/analyze_date_vs_batch.py --glob 'evals/out/blank_diag/batch_2026110*.json'
+  python evals/analyze_date_vs_batch.py --include-replicates   # exploratory only
+
+Which batches enter
+===================
+By default the test uses the scheduled batches only: sixteen on the five stable
+dates plus six on 11-13 and 11-14, for 22 in all. The two same-seed replicates on
+11-13 afternoon were launched *after* the low readings were seen, so they are not
+exchangeable with the fixed schedule and are excluded. `--include-replicates`
+adds them back (24 batches); that variant is exploratory and is reported as a
+sensitivity check, not as the main test.
 """
 from __future__ import annotations
 
@@ -167,9 +177,14 @@ def main() -> int:
     ap.add_argument("--glob", default="evals/out/blank_diag/batch_2026*.json",
                     help="batch record files; meta files are ignored")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--include-replicates", action="store_true",
+                    help="also use the result-triggered 11-13 replicates "
+                         "(exploratory; breaks exchangeability with the schedule)")
     args = ap.parse_args()
 
     paths = [p for p in sorted(glob.glob(args.glob)) if not p.endswith(".meta.json")]
+    if not args.include_replicates:
+        paths = [p for p in paths if "replicate" not in Path(p).name]
     if not paths:
         print("no batch files matched")
         return 1
