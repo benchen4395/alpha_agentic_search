@@ -273,6 +273,19 @@ for _w, _ in _ga.WINDOWS:
     _eq = sum(_qd(_w, q) for q in _qs) / len(_qs)
     _maxdiff = max(_maxdiff, abs(_eq - _grows[_w]["gap"]))
 add("equal-weight vs pooled max |diff| <= 0.3", _maxdiff <= 0.3 + 1e-9, "True")
+def _eqw(_w):
+    _qs = sorted(q for (w, q) in _cells if w == _w)
+    return sum(_qd(_w, q) for q in _qs) / len(_qs)
+# Abstract / contributions / conclusion: 96.0 -> 13.3 (11-13 B3) -> 3.4 (11-14)
+add("equal-weight five-date / B3 / 11-14",
+    "%.1f / %.1f / %.1f" % (_eqw("five stable dates"), _eqw("11-13 B3"), _eqw("11-14")),
+    "96.0 / 13.3 / 3.4")
+add("equal-weight 11-13 B1 / B2", "%.1f / %.1f" % (_eqw("11-13 B1"), _eqw("11-13 B2")),
+    "93.3 / 66.3")
+add("every question contracts five-date -> B3 and -> 11-14",
+    all(_qd("11-13 B3", q) < _qd("five stable dates", q) - 50
+        and _qd("11-14", q) < _qd("five stable dates", q) - 50
+        for q in ("GAIA-008", "GAIA-095", "GAIA-096")), "True")
 _bd = []
 for _n in _ga.window_names(_ga.load_files(), "five"):
     _a = _b = _c = _d = 0
