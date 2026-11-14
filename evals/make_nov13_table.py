@@ -82,8 +82,10 @@ def main() -> int:
 batches; ``rep.'': a same-seed repeat launched later. Valid calls exclude transport
 failures. Column $\sigma$ counts blanks carrying the signature of
 Eq.~\ref{eq:sig}---normal stop, empty visible content, no reasoning characters---and
-is the quantity the five earlier dates count; all %d blanks on this date carry it, so
-what changed on 11-13 is the rate and the latency, not the form of the event.
+is the quantity the five earlier dates count; all %d blanks in these five batches carry it, so
+what changed on 11-13 is the rate and the latency, not the form of the event. Twelve further
+blanks in the same batches fell in the control cells and are counted in
+Table~\ref{tab:dates} rather than here.
 ``Term.'' lists the terminal labels of the blanks. Blank and answer latency are medians in
 seconds.}
 \label{tab:nov13}

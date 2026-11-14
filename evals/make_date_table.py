@@ -59,10 +59,12 @@ def main() -> int:
     ap.add_argument("--glob", default=str(ROOT / "evals/out/blank_diag/batch_2026*_[AB][0-9].json"))
     ap.add_argument("--exclude-dates", default="",
                     help="comma-separated YYYY-MM-DD dates left out of the table")
-    ap.add_argument("--separate-dates", default="2026-11-13",
+    ap.add_argument("--separate-dates", default="2026-11-13,2026-11-14",
                     help="comma-separated dates shown below the total, by batch, and "
-                         "not pooled into it (a suspected serving change; see "
-                         "evals/REPLICATE_PREREG.md)")
+                         "not pooled into it (11-13 because its trigger group collapsed "
+                         "inside the day; 11-14 because it is the day after the collapse "
+                         "and a reader needs to see the rate stay low; see "
+                         "evals/REPLICATE_PREREG.md and evals/RECHECK_20261114_PREREG.md)")
     ap.add_argument("--out", default=str(ROOT / "paper/tab_dates.tex"))
     ap.add_argument("--min-batches", type=int, default=3,
                     help="a date with fewer batches than this is reported as incomplete")
@@ -178,10 +180,12 @@ Trigger pools variants \textcircled{1} and \textcircled{3} of the three
 questions; the empty-block control is split because one of its three questions
 moved on 2026-11-04 and the other two did not. The pre-step row is that cell in
 the nine-reading series before 2026-11-04. Asterisks mark dates with fewer than
-three batches. The last rows give 11-13 batch by batch, with its two repeats in
-Table~\ref{tab:nov13}: it is not pooled into the total because the trigger group fell
-within that day, so a pooled figure would hide the trajectory
-(Section~\ref{sec:nov13}).}
+three batches. The last rows give 11-13 and 11-14 batch by batch, with the two 11-13
+repeats in Table~\ref{tab:nov13}: neither date is pooled into the total, because the
+trigger group fell inside the first of them and stayed low on the next, so a pooled
+figure would hide the trajectory (Section~\ref{sec:nov13}). On 11-14 the denominators
+sit below the planned counts where calls were lost to transport timeouts, the same
+shortfall this table already reports for the earlier dates.}
 \label{tab:dates}
 \setlength{\tabcolsep}{3pt}
 \begin{tabular}{@{}lrrrrr@{}}
