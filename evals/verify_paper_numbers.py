@@ -325,6 +325,32 @@ from scipy.stats import beta as _beta
 add("interleaved escape CP upper", "%.1e" % _beta.ppf(0.95, 4, 14400 - 3), "5.4e-04")
 add("escape bound ratio", "%.1f" % (3.116e-3 / _beta.ppf(0.95, 4, 14400 - 3)), "5.8")
 
+
+# Mean accuracy per backend and benchmark (Table tab:meanacc).
+import sys as _sys; _sys.path.insert(0, ".")
+import evals.paper_analyses as _PA
+_ma = []
+for _n, _a, _b in _PA.MAIN_MODELS:
+    _rows = _PA.find_rows(_a, _b)
+    if not _rows:
+        continue
+    _pr = _PA.pair_arms(_rows)
+    _bl = sum(_PA.is_correct(v["baseline"]) for v in _pr.values()) / len(_pr) * 100
+    _al = sum(_PA.is_correct(v["agentloop"]) for v in _pr.values()) / len(_pr) * 100
+    _ma.append((_n, _bl, _al, (_bl + _al) / 2))
+_ma.sort(key=lambda t: -t[3])
+add("GAIA mean acc (desc)", " ".join("%.2f" % t[3] for t in _ma),
+    "52.80 43.97 32.11 29.96 28.45 27.59 27.16 9.27 7.11 5.39")
+add("GAIA mean acc range", "%.1f-%.1f" % (_ma[-1][3], _ma[0][3]), "5.4-52.8")
+
+import json as _json
+_bz = _json.load(open("evals/out/bcz_v17_full289_x2.json"))
+_acc = []
+for _arm in ("baseline", "agentloop"):
+    _v = [r for r in _bz if r["arm"] == _arm and not r.get("err")]
+    _acc.append(sum(_PA.is_correct(r) for r in _v) / len(_v) * 100)
+add("BC-ZH single / multi / mean", "%.2f / %.2f / %.2f" % (_acc[0], _acc[1], sum(_acc) / 2),
+    "13.93 / 14.97 / 14.45")
 # ---------------------------------------------------------------- report
 print("=" * 74)
 bad = 0
