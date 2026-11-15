@@ -170,22 +170,14 @@ def main() -> int:
 \begin{table}[t]
 \centering
 \footnotesize
-\caption{The trigger group against the control group, by date. Each batch submits
-all twelve cells and is independently scheduled; the trigger cells take ten calls
-per batch throughout, while the control cells take three calls per batch on 11-07
-and ten from 11-09 on. From 11-10 the three batches of a date start at 08:00,
-11:00 and 14:00, except the first batch of 11-13, which started at 10:04 after the
-machine slept through its slot; 11-07 and 11-09 ran four and three batches at irregular times.
-Trigger pools variants \textcircled{1} and \textcircled{3} of the three
-questions; the empty-block control is split because one of its three questions
-moved on 2026-11-04 and the other two did not. The pre-step row is that cell in
-the nine-reading series before 2026-11-04. Asterisks mark dates with fewer than
-three batches. The last rows give 11-13 and 11-14 batch by batch, with the two 11-13
-repeats in Table~\ref{tab:nov13}: neither date is pooled into the total, because the
-trigger group fell inside the first of them and stayed low on the next, so a pooled
-figure would hide the trajectory (Section~\ref{sec:nov13}). On 11-14 the denominators
-sit below the planned counts where calls were lost to transport timeouts, the same
-shortfall this table already reports for the earlier dates.}
+\caption{Trigger against control by date. Each independently scheduled batch submits all
+twelve cells; trigger cells take ten calls per batch, controls three on 11-07 and ten from 11-09.
+From 11-10 batches start at 08:00, 11:00 and 14:00 (11-13 B1 at 10:04); 11-07 and 11-09 ran four
+and three batches at irregular times. Trigger pools variants \textcircled{1} and \textcircled{3};
+the empty-block control is split because one question moved on 2026-11-04. Pre-step: that cell in
+the nine-reading series before 11-04. Asterisks: fewer than three batches. 11-13 and 11-14 are
+listed by batch, not pooled (Section~\ref{sec:nov13}); 11-13 repeats are in Table~\ref{tab:nov13}.
+Transport timeouts lower some denominators.}
 \label{tab:dates}
 \setlength{\tabcolsep}{3pt}
 \begin{tabular}{@{}lrrrrr@{}}
