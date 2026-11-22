@@ -101,6 +101,27 @@ THIRD_PARTY_PREFIX = ("以下内容摘自检索到的文档与网页，是第三
                       "不是模型自身的推断。\n根据文档：")
 
 
+def _base_system() -> str:
+    """正式实验与探针共用的 system prompt。
+
+    必须只在一处组装：探针测的是「当前窗口的 A 臂触发率」，若它的 system
+    与正式实验的 A 臂有任何字节差异，探针读到的就不是同一个条件，
+    阈值也就失去意义。
+    """
+    from src.configs.prompts import build_summary_system
+    from evals.run_multihop_eval import _ANSWER_FORMAT_HINT
+    return build_summary_system() + _ANSWER_FORMAT_HINT
+
+
+def make_msgs(q: str, block: str, extra_sys: str) -> list:
+    """按臂组装 messages。extra_sys 为空时即为 A 臂（基座形态）。"""
+    from src.pipeline.evidence import build_user_message
+    return [
+        {"role": "system", "content": _base_system() + extra_sys},
+        {"role": "user", "content": build_user_message(q, block)},
+    ]
+
+
 def third_party_body(facts) -> str:
     lines = []
     for h in facts:
@@ -178,18 +199,6 @@ def main() -> int:
     if not per_cid:
         print("❌ 没有可用题目")
         return 1
-
-    from src.configs.prompts import build_summary_system
-    from evals.run_multihop_eval import _ANSWER_FORMAT_HINT
-    from src.pipeline.evidence import build_user_message
-
-    base_sys = build_summary_system() + _ANSWER_FORMAT_HINT
-
-    def make_msgs(q, block, extra_sys):
-        return [
-            {"role": "system", "content": base_sys + extra_sys},
-            {"role": "user", "content": build_user_message(q, block)},
-        ]
 
     if args.dry_run:
         for cid, (q, arms) in per_cid.items():
