@@ -290,8 +290,8 @@ def emit_wide_latex(wrows, out_path):
         "\\caption{The twenty-eight-question extension, both readings (W1 Oct~26, "
         "W2 Nov~4), every question retained. Counts are blank/valid per cell; (iv) "
         "is the empty-block control. Question identifiers omit the shared "
-        "\\texttt{GAIA-} prefix. GAIA-029 is kept although its control blanks, "
-        "since excluding it would condition the sample on the outcome.}"
+        "\\texttt{GAIA-} prefix. GAIA-029 is kept although its control blanks: "
+        "excluding it would condition on the outcome.}"
     )
     lines.append("\\label{tab:wide-audit}")
     lines.append("\\begin{tabular}{@{}lrrrrrr@{\\hspace{3pt}}lrrrrrr@{}}")

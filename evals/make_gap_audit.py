@@ -163,8 +163,8 @@ def main() -> int:
         "\\setlength{\\tabcolsep}{2.6pt}",
         "\\caption{Counts behind Table~\\ref{tab:gap} by question: blanks over valid calls,",
         "arm~(i) then arm~(v). $\\bar d_{q}$ weights questions equally; weighting the sixteen",
-        "five-date batches equally gives $%+.1f$" % eq_batch,
-        "(range $%+.1f$ to $%+.1f$).}" % (min(batch_d), max(batch_d)),
+        "five-date batches equally gives $%+.1f$ ($%+.1f$ to $%+.1f$).}"
+        % (eq_batch, min(batch_d), max(batch_d)),
         "\\label{tab:gapcells}",
         "\\begin{tabular}{@{}l" + "c" * len(qnames) + "r@{}}",
         "\\toprule",
