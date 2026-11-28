@@ -85,3 +85,9 @@ paper/*.out
 paper/*.blg
 paper/*.bbl
 paper/example_paper.pdf
+
+# latexmk state files: regenerated on every build, machine-local
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.synctex.gz
+paper/build_*.pdf
