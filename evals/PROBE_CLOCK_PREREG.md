@@ -143,3 +143,75 @@ Saturday). Those two dose points therefore carried an internally inconsistent
 date. They are not used in the primary or secondary comparisons, both of which
 involve only 10-27 and 11-10, so no tested conclusion depends on them. The two
 points are still flagged wherever the dose table is shown.
+
+---
+
+# Pre-registration: the prompt-clock probe, third round (trigger cells)
+
+Written 2026-11-28 13:30 CST, before any call of round 3 was sent. Rounds 1 and
+2 are already known to the author; what this document fixes is the design and
+the analysis of round 3, not the hypothesis it tests.
+
+## What rounds 1-2 leave open
+
+Round 2 probed the *control* cell (iv), the empty block of GAIA-096, on the step
+of 2026-11-04. It found no date-line effect and established that writing an old
+date back does not restore the old rate (13/50 against 3/55 pre-step,
+p = 0.0054). The paper's central evidence, however, is the *trigger* cells: the
+two conditions whose rate collapsed across 2026-11-13 and 2026-11-14, from
+960/960 over five dates to 9/60 and then 12/178. No date-line control exists
+for that collapse. Round 3 supplies one.
+
+## Design
+
+Three questions, two trigger variants, two arms, twenty calls per
+cell-variant-arm, interleaved at random inside one process.
+
+| arm | what the system prompt carries |
+|---|---|
+| `live` | the real clock, re-rendered inside every call |
+| `frozen_stable` | frozen at `2026-11-10 09:00:00 CST` |
+
+Cells, all under the runner's blank rule:
+
+- `GAIA-008`, `GAIA-095`, `GAIA-096` (the three questions the collapse series uses)
+- variants `①旧标签+证据` and `③仅旧标签` -- the two the paper calls trigger
+
+`2026-11-10` is chosen because it is one of the five dated batches the paper
+calls stable (Table 8, 7/30 trigger blank), so the frozen arm carries a date
+from *before* the collapse. Hour is held at 09:00:00 so that hour of day cannot
+masquerade as a date effect, matching round 2.
+
+Total 3 x 2 x 2 x 20 = 240 calls. No retries folded into the report: a transport
+failure is a failure.
+
+## Analysis fixed in advance
+
+**Primary comparison, one test, no correction:** `GAIA-096` under `①旧标签+证据`,
+`live` against `frozen_stable`. Reported with the runner rule and with the
+strict rule (a reply that is only `##` also counts as blank), both numbers,
+always.
+
+**Secondary, reported as a family with Holm correction over the remaining five
+cell-variant pairs.**
+
+**Pooled:** all three questions under each variant, `live` against
+`frozen_stable`, as a summary line with an interval, not as a test.
+
+**What the outcome means, fixed now:**
+
+- `frozen_stable` blanks near 20/20 while `live` stays low -> the date line
+  carries the collapse. The paper's reading that something outside the prompt
+  text changed must be withdrawn and Section 7 rewritten accordingly.
+- both arms low -> the date line does not carry the collapse; the paper adds one
+  sentence to Section 7 citing this probe.
+- intermediate, overlapping intervals -> reported as such; no claim either way.
+
+## What will not be done
+
+- No arm, variant or cell dropped for an inconvenient rate.
+- No reps added to push a comparison past 0.05.
+- The primary comparison not changed after seeing the numbers. If it must
+  change, the change goes in a new dated section and the original stays.
+- The three questions are not selected after the fact; they are the three the
+  collapse series already uses.
