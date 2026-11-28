@@ -215,3 +215,52 @@ cell-variant pairs.**
   change, the change goes in a new dated section and the original stays.
 - The three questions are not selected after the fact; they are the three the
   collapse series already uses.
+
+## Result, third round (written 2026-11-28 15:40, after scoring)
+
+240 calls, 237 valid. Three `APITimeoutError`s, all on the live arm (GAIA-096 under
+`①旧标签+证据` twice, GAIA-096 under `③仅旧标签` once), are dropped; the arms carry 117 and
+120 valid calls rather than 120 each.
+
+**Primary, as fixed above:** GAIA-096 under `①旧标签+证据`, live against `frozen_stable`,
+$1/18 = 5.6\%$ against $0/20 = 0.0\%$, Fisher $p = 0.474$, Newcombe 95% interval
+$-11.2$ to $+25.8$ points. The runner rule and the strict rule return identical counts: no
+reply in this round was a bare `##`.
+
+**Secondary, Holm over six:** every adjusted $p$ is $1.000$.
+
+**Pooled, described and not tested:** `①` live $2/58$ against frozen $0/60$; `③` live
+$2/59$ against frozen $1/60 = 1.7\%$.
+
+**All arms:** `frozen_stable` $1/120 = 0.8\%$, live $4/117 = 3.4\%$, Fisher $p = 0.209$.
+
+### Why the null is not the null we expected
+
+The design assumed the live arm would still be blanking, so that a frozen arm which also
+blanked would identify the date line. On 11-28 neither arm blanks. The trigger cells read
+$3.4\%$ under the live clock, against the $90$ to $100\%$ they returned on 10-31, 11-03,
+11-04 and 11-08. The mechanism had already switched off in both arms before the freeze was
+applied, so the primary comparison had no room to move. A null from two arms at the floor is
+not evidence that the date string is irrelevant.
+
+What the round does establish is narrower and still worth recording: a date string is not a
+*sufficient* carrier. `frozen_stable` is pinned to 11-10, a date on which GAIA-096 under
+`①` read $100\%$; pinned there, it returns $0/20$ on that cell. Writing the old date into the
+prompt does not bring the old behaviour back. Necessity is untested, because the live arm no
+longer fires either.
+
+This is consistent with round 2 and not a repetition of it: round 2 froze a control cell that
+never fired; round 3 froze the trigger cells, at a time when they had already stopped firing.
+
+### Branch taken
+
+The rule above says that if `frozen_stable` is not high, the date line is not the carrier and
+the paper gains one sentence citing the probe rather than a rewrite of Section 7. That is the
+branch taken. Section 7 is unchanged; the appendix reports the round, including the reason the
+comparison is uninformative about necessity.
+
+### Cost and artefacts
+
+240 calls, 62 minutes wall clock, 3 transport failures, 0 malformed replies.
+Runner `evals/probe_clock_triggers.py`, scorer `evals/score_clock_r3.py`, records
+`evals/out/blank_diag/probe_clock_r3_20261128.json`.
