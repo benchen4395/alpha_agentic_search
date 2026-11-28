@@ -351,6 +351,43 @@ for _arm in ("baseline", "agentloop"):
     _acc.append(sum(_PA.is_correct(r) for r in _v) / len(_v) * 100)
 add("BC-ZH single / multi / mean", "%.2f / %.2f / %.2f" % (_acc[0], _acc[1], sum(_acc) / 2),
     "13.93 / 14.97 / 14.45")
+# ------------------------------------------------- cell-as-unit tests (Sec. 9)
+# These back the paragraph "What survives when the cell replaces the call."
+# They must stay in the verifier: the whole point of that paragraph is that the
+# numbers hold up when the call stops being the unit, so a silent drift there
+# would invalidate a concession the paper makes to a reviewer.
+import importlib.util as _ilu3
+_spec4 = _ilu3.spec_from_file_location("_cut", ROOT / "evals/cluster_unit_tests.py")
+_cut = _ilu3.module_from_spec(_spec4)
+_spec4.loader.exec_module(_cut)
+from scipy.stats import friedmanchisquare as _fried
+_cper = {l: _cut.load_period(f, m) for l, f, m in _cut.PERIODS}
+_clab = [x[0] for x in _cut.PERIODS]
+_ccells = sorted({k for l in _clab for k in _cper[l]})
+_ctrig = [c for c in _ccells if c[1][0] in _cut.TRIGGER_MARKS]
+_cctrl = [c for c in _ccells if c[1][0] not in _cut.TRIGGER_MARKS]
+add("cell-unit: trigger / control cell count", "%d / %d" % (len(_ctrig), len(_cctrl)), "6 / 12")
+_, _, _p56, _ = _cut.sign_flip(_cper, _ctrig, _clab, "R5", "R6")
+_, _, _p67, _ = _cut.sign_flip(_cper, _ctrig, _clab, "R6", "R7")
+add("sign-flip p at the two largest boundaries", "%.4f / %.4f" % (_p56, _p67), "0.0625 / 0.0625")
+add("sign-flip floor for six cells", "%.3f" % (2 / 2 ** 6), "0.031")
+def _fr(group, labs):
+    return _fried(*[[_cut.rate(_cper, c, l) for c in group] for l in labs])
+_st9, _pp9 = _fr(_ctrig, _clab)
+add("Friedman trigger, 9 readings", "%.2f / %.1e" % (_st9, _pp9), "26.12 / 1.0e-03")
+_st7, _pp7 = _fr(_ctrig, _clab[2:])
+add("Friedman trigger, readings 3-9", "%.2f / %.1e" % (_st7, _pp7), "21.26 / 1.6e-03")
+_stc, _ppc = _fr(_cctrl, _clab)
+add("Friedman control, 9 readings", "%.1e" % _ppc, "3.9e-04")
+_stc2, _ppc2 = _fr([c for c in _cctrl if c[0] != "GAIA-096"], _clab)
+add("Friedman control without GAIA-096", "%.2f" % _ppc2, "0.11")
+def _span(c):
+    _r = [_cut.rate(_cper, c, l) for l in _clab]
+    return 100 * (max(_r) - min(_r))
+add("cell spans: trigger min / control max", "%.0f / %.0f"
+    % (min(_span(c) for c in _ctrig), max(_span(c) for c in _cctrl)), "70 / 50")
+add("control cells with span below 12", "%d" % sum(1 for c in _cctrl if _span(c) < 12), "9")
+
 # ---------------------------------------------------------------- report
 print("=" * 74)
 bad = 0
