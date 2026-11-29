@@ -388,6 +388,55 @@ add("cell spans: trigger min / control max", "%.0f / %.0f"
     % (min(_span(c) for c in _ctrig), max(_span(c) for c in _cctrl)), "70 / 50")
 add("control cells with span below 12", "%d" % sum(1 for c in _cctrl if _span(c) < 12), "9")
 
+# ------------------------------------------------- two-path appendix
+# Appendix "One Alias on Two Paths": deepseek-v4-pro over gateway vs native.
+# The file lives outside evals/out/blank_diag, so it is loaded by full path.
+_tp_path = ROOT / "evals/out/native_provider_deepseek.json"
+if _tp_path.exists():
+    from scipy.stats import mannwhitneyu as _mwu
+    _tp = json.loads(_tp_path.read_text())
+    _tv_ = [r for r in _tp if "blank" in r and not r.get("error")]
+    _te_ = [r for r in _tp if r.get("error")]
+    add("two-path total / valid calls", "%d / %d" % (len(_tp), len(_tv_)), "180 / 172")
+
+    def _arm(ep, kind):
+        # variant labels start with a circled digit; 1 and 3 are triggers, 4 the control
+        pick = "\u2460\u2462" if kind == "trig" else "\u2463"
+        xs = [r for r in _tv_ if r["endpoint"] == ep and r["variant"][0] in pick]
+        return sum(r["blank"] for r in xs), len(xs)
+
+    add("two-path trigger blanks, gateway", "%d/%d" % _arm("gateway", "trig"), "0/60")
+    add("two-path trigger blanks, native", "%d/%d" % _arm("native", "trig"), "0/60")
+    # one-sided 95% upper bound on a zero numerator (rule of 3 exact form)
+    add("two-path trigger upper bound", "%.2f" % (100 * (1 - 0.05 ** (1 / 60))), "4.87")
+
+    # the eight cells that completed on both paths; GAIA-008 control did not
+    _core = [r for r in _tv_
+             if not (r["cid"] == "GAIA-008" and r["variant"][0] == "\u2463")]
+    for _ep in ("gateway", "native"):
+        _xs = [r for r in _core if r["endpoint"] == _ep]
+        add("two-path pooled eight cells, %s" % _ep,
+            "%d/%d" % (sum(r["blank"] for r in _xs), len(_xs)), "0/80")
+
+    _lat = {e: [r["latency"] for r in _tv_ if r["endpoint"] == e]
+            for e in ("gateway", "native")}
+    _len = {e: [r["content_len"] for r in _tv_ if r["endpoint"] == e]
+            for e in ("gateway", "native")}
+    add("two-path median latency, gw / nat",
+        "%.0f / %.0f" % (st.median(_lat["gateway"]), st.median(_lat["native"])), "59 / 154")
+    add("two-path median length, gw / nat",
+        "%.0f / %.0f" % (st.median(_len["gateway"]), st.median(_len["native"])), "577 / 226")
+    add("two-path latency MWU p", "%.1e" % _mwu(_lat["gateway"], _lat["native"]).pvalue, "1.7e-19")
+    add("two-path length MWU p", "%.1e" % _mwu(_len["gateway"], _len["native"]).pvalue, "3.3e-14")
+
+    _ge = sum(1 for r in _te_ if r["endpoint"] == "gateway")
+    _ne = sum(1 for r in _te_ if r["endpoint"] == "native")
+    add("two-path transport failures, gw / nat", "%d/90 / %d/90" % (_ge, _ne), "8/90 / 0/90")
+    add("two-path failure Fisher p", "%.4f" % fp(_ge, 90, _ne, 90), "0.0066")
+    # every gateway failure fell in one cell
+    _cells = {(r["cid"], r["variant"][0]) for r in _te_}
+    add("two-path failing cells", "%d" % len(_cells), "1")
+
 # ---------------------------------------------------------------- report
 print("=" * 74)
 bad = 0
