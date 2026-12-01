@@ -91,3 +91,6 @@ paper/*.fdb_latexmk
 paper/*.fls
 paper/*.synctex.gz
 paper/build_*.pdf
+
+# arXiv 提交包（由 paper/make_arxiv_pkg.sh 生成，可随时重建）
+paper/dist/
