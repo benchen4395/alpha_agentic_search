@@ -97,3 +97,26 @@ paper/dist/
 paper/*.bak*
 paper/example_paper.*
 paper/dist/
+
+# ---- 论文：仓库只发布编译好的 PDF ----
+# LaTeX 源码、图表源文件与样式文件留在本地，不进版本库：
+# 期刊/会议模板文件（icml2026.sty 等）有各自的分发许可，图表可由
+# make_*_figures.py 从 evals/out/ 重算，而 main.pdf 才是读者要的东西。
+# arXiv 投稿包用 paper/make_arxiv_pkg.sh 在本地重建。
+paper/*
+!paper/main.pdf
+
+# ---- 一次性实验脚本与记录 ----
+# evals/ 只保留与 main 分支一致的通用评测入口。本轮研究产生的 150+ 个分析、
+# 审计、轮询与预注册文件都绑定特定实验窗口和日志快照，脱离 evals/out/
+# （已忽略）无法运行，对仓库使用者没有价值，留在本地即可。
+evals/*
+!evals/README.md
+!evals/__init__.py
+!evals/datasets.py
+!evals/run_multihop_eval.py
+!evals/run_parallel_eval.py
+!evals/compare_vs_commit.py
+
+# 本轮研究的过程文档（架构笔记、故障统计快照）
+docs/
