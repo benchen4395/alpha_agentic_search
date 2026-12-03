@@ -22,6 +22,16 @@ Alpha Agentic Search 对上述问题做了初步探索，其思想内核在快�
 - 交流与建议：benchen4395@gmail.com
 - 英文版说明：*[English README](README_en.md)*
 
+### 论文
+
+本仓库对应的技术报告已发布为预印本：
+
+> **Diagnoses Can Fail to Transport: Cross-Window Instability of Conditional Failure Risk in Agent Evaluation**
+> Ben Chen, Zihan Liang, Fan Yang, Wenwu Ou, Xinchao Wang
+> *Preprints.org*, 2026. DOI: [10.20944/preprints202612.0034.v1](https://doi.org/10.20944/preprints202612.0034.v1)
+
+编译稿见仓库根目录 [`Diagnoses_Can_Fail_to_Transport.pdf`](Diagnoses_Can_Fail_to_Transport.pdf) 与 [`paper/main.pdf`](paper/main.pdf)。
+
 <table align="center">
   <tr>
     <td align="center"><img width="450" src="images/benbot_hello.png" alt="benbot hello"></td>
@@ -48,6 +58,7 @@ The demo of benbot (AAS) in local Macbook.
 - [9. 测试](#9-测试)
 - [10. 路线图](#10-路线图)
 - [11. License](#11-license)
+- [12. 关于 AI 辅助](#12-关于-ai-辅助)
 
 ---
 
@@ -781,3 +792,18 @@ python -m pytest tests/test_p2.py -k "StreamFilter"             # 流式分隔�
 ## 11. License
 
 MIT — 学习交流与商业用途均可。
+
+---
+
+## 12. 关于 AI 辅助
+
+本仓库的**设计决策、实验方案、结果判断与所有结论均由作者本人做出并负责**。在实现与写作过程中，使用了 Anthropic 的 Claude 作为编程与研究辅助工具，它承担了相当繁重的工作，作者对此表示诚挚感谢。
+
+具体地，Claude 参与了以下环节：
+
+- **代码实现与重构** —— 检索链路、分层记忆 RAG 栈、缓存策略、CLI/Web 界面的大量代码草稿与重构建议
+- **实验脚手架** —— 跨模型评测、故障注入、隔离诊断等脚本的编写与调试
+- **文档撰写** —— README 与论文初稿的文字组织、措辞打磨与内部一致性检查
+- **缺陷排查** —— 日志分析、边界条件复现、回归测试补全
+
+需要明确的是：**AI 工具不作为本项目的作者、贡献者或共同署名者**，也不对任何内容承担责任。所有数字与论断均经作者核验；论文中的每一个数值都由仓库内的校验脚本从原始日志重新计算得出（见论文附录）。若发现错误，责任在作者本人。

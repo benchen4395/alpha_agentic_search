@@ -22,6 +22,16 @@ Alpha Agentic Search is a first exploration of these questions; its core ideas h
 - Feedback & discussion: benchen4395@gmail.com
 - Chinese README: *[中文版 README](README.md)*
 
+### Paper
+
+The technical report behind this repository is available as a preprint:
+
+> **Diagnoses Can Fail to Transport: Cross-Window Instability of Conditional Failure Risk in Agent Evaluation**
+> Ben Chen, Zihan Liang, Fan Yang, Wenwu Ou, Xinchao Wang
+> *Preprints.org*, 2026. DOI: [10.20944/preprints202612.0034.v1](https://doi.org/10.20944/preprints202612.0034.v1)
+
+Compiled PDF: [`Diagnoses_Can_Fail_to_Transport.pdf`](Diagnoses_Can_Fail_to_Transport.pdf) and [`paper/main.pdf`](paper/main.pdf).
+
 <table align="center">
   <tr>
     <td align="center"><img width="450" src="images/benbot_hello.png" alt="benbot hello"></td>
@@ -48,6 +58,7 @@ The demo of benbot (AAS) in local Macbook.
 - [9. Testing](#9-testing)
 - [10. Roadmap](#10-roadmap)
 - [11. License](#11-license)
+- [12. Use of AI Assistance](#12-use-of-ai-assistance)
 
 ---
 
@@ -796,3 +807,18 @@ Several modules also ship a runnable self-check / demo via `python -m xxx` (`src
 ## 11. License
 
 MIT — free for both learning and commercial use.
+
+---
+
+## 12. Use of AI Assistance
+
+**The design decisions, experimental protocols, interpretation of results and all conclusions in this repository were made by the author, who takes responsibility for them.** Anthropic's Claude was used as a programming and research assistant throughout development and writing, and it carried a substantial share of the work; the author is sincerely grateful for that help.
+
+Specifically, Claude contributed to:
+
+- **Implementation and refactoring** — draft code and refactoring proposals for the retrieval chain, the layered memory RAG stack, the cache policy, and the CLI/Web interface
+- **Experiment scaffolding** — writing and debugging the cross-model evaluation, fault-injection and isolated-diagnosis scripts
+- **Documentation** — organising and tightening the prose of this README and of the paper draft, and checking the manuscript for internal consistency
+- **Defect hunting** — log analysis, boundary-case reproduction and regression-test coverage
+
+To be explicit: **AI tools are not authors, contributors or co-signatories of this project**, and bear no responsibility for its contents. Every number and claim was verified by the author; each value in the paper is recomputed from the raw logs by the verification script shipped in this repository (see the paper's appendix). Any remaining error is the author's alone.
