@@ -260,7 +260,9 @@ DEEPSEEK_API_KEY_ENV: str = "DEEPSEEK_API_KEY"
 OPENAI_BASE_URL: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
 OPENAI_API_KEY_ENV: str = "OPENAI_API_KEY"
 
-TOKENVERSE_BASE_URL: str = os.getenv("TOKENVERSE_BASE_URL", "https://INTERNAL_GATEWAY_REDACTED")
+# 内部网关地址不写入仓库：未设置环境变量时该 provider 不可用，
+# 需要使用时显式 export TOKENVERSE_BASE_URL。
+TOKENVERSE_BASE_URL: str = os.getenv("TOKENVERSE_BASE_URL", "")
 TOKENVERSE_API_KEY_ENV: str = "TOKENVERSE_API_KEY"
 
 

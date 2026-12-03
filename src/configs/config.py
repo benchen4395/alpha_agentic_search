@@ -76,8 +76,8 @@ IQS_MAX_QUERY_CHARS: int = int(os.getenv("IQS_MAX_QUERY_CHARS", "500"))
 
 
 # ============== 代理 ==============
-# 当 web_search(use_proxy=True) 时使用此代理
-# 例如："" 或 ""
+# 当 web_search(use_proxy=True) 时使用此代理；不设默认值，部署环境自行 export SEARCH_PROXY。
+# 仓库不指定具体出口。
 SEARCH_PROXY: str = os.getenv("SEARCH_PROXY", "")
 
 # web_search 默认是否启用代理（也可在调用时通过 use_proxy 参数覆盖）
